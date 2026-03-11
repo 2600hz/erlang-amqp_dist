@@ -30,7 +30,7 @@
 -define(HEARTBEAT_PERIOD, parameter(heartbeat_period_ms)).
 -define(HEARTBEAT_TIMEOUT, parameter(heartbeat_timeout_ms)).
 -define(RECONNECT_AFTER, parameter(pause_before_reconnect_ms)).
--define(GEN_SERVER_CALL_TIMEOUT, parameter(server_call_timeout_ms)).
+-define(AMQP_DIST_CALL_TIMEOUT, parameter(server_call_timeout_ms)).
 
 -define(milliseconds_in_second, 1000).
 -define(microseconds_in_second, 1000000).
@@ -337,7 +337,7 @@ is_up(Node) ->
         Pid when is_pid(Pid) ->
             case is_process_alive(Pid) of
                 true ->
-                    try gen_server:call(Pid, {is_up, Node}, ?GEN_SERVER_CALL_TIMEOUT) of
+                    try gen_server:call(Pid, {is_up, Node}, ?AMQP_DIST_CALL_TIMEOUT) of
                         Alive when is_boolean(Alive) -> Alive;
                         _NotABool -> false
                     catch
