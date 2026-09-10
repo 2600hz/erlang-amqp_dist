@@ -4,6 +4,10 @@ Status: DRAFT (from code review of `amqp_dist`, `amqp_dist_node`, `amqp_dist_acc
 `amqp_dist.hrl`; cross-checked against OTP 26/28 `dist_util`, `inet_tcp_dist`,
 `net_kernel` behavior).
 
+Progress: **Phase 0 (regression tests) is under way — the unit-level part of T3/T4/T6/T7
+has landed** (commit `1201cce`, branch `preso2026`). See "Phase 0 status" below for the
+per-test marks and harness findings.
+
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
 investigated/validated* when addressing it. It deliberately does **not** prescribe fixes.
@@ -514,10 +518,30 @@ after every fix.
 
 Harness notes:
 
-- No test infrastructure exists yet. Add a `test/` directory (EUnit for unit-level,
-  Common Test for multi-node scenarios) and wire via `rebar.config`; `cover_enabled`
-  is already set. Vendor `./rebar3` is broken — use the system `rebar3` on PATH
-  (`/home/james/.local/bin/rebar3`).
+- ✅ Test infrastructure (partial): `test/` added and EUnit wired via `rebar.config`
+  (unit-level tests run on OTP 26.2.5 and 28.5.0.4, 20 tests green). Common Test
+  multi-node suite is still **step 2** (T1/T2/T5, integration halves of T3/T4/T6/T7).
+  `cover_enabled` is already set in `rebar.config`. Vendor `./rebar3` is broken
+  ("corrupt atom table" / "re-compile with an Erlang/OTP 28 compiler") — use the
+  system `rebar3` on PATH (`/home/james/.local/bin/rebar3`, 3.27.0 on OTP 28).
+- ✅ `rebar3_auto` + `rebar3_gpb_plugin` removed from `rebar.config` (commit `1201cce`):
+  they are unused (no `.proto`/gpb sources) and broke rebar3 startup under OTP 26
+  ("corrupt atom table" while loading plugin code paths). No behaviour impact.
+- ✅ TEST-gated exports added to `src/` (no runtime impact on non-test builds):
+  `amqp_dist:death_row/0,1`; `amqp_dist_node:encode/1, decode/1, send_pending/2`.
+- ⚠ Cross-OTP build hygiene (found while running step 1): `_build/` is **not portable
+  across OTP majors**. rebar3's compiler reads previously-built `.beam` files into the
+  atom table and crashes (`beam_lib:scan_beam` → 'corrupt atom table') when the OTP
+  version changes underneath it. Verified workaround: build from a clean checkout copy
+  (or a fresh `REBAR_BUILD_DIR`) per OTP version; a fully-isolated OTP 26.2.5 build ran
+  the same 20 tests green.
+- 🔎 Finding (grounded while writing T3/T7, relevant to M3): every `dist_util` `f_recv`
+  call site pattern-matches a **list** chunk (`recv_name` → `{ok,[$N|_]}`,
+  `recv_challenge_new` → `{ok,[$N,...]}`/`{ok,[$n|_]}`,
+  `recv_challenge_reply` → `{ok,[$r,CB3,...|SumB]}` with `length(SumB) =:= 16`,
+  `recv_status_reply` → `{ok,[$s|Stat]}`). The existing list-shaped decoding in
+  `amqp_dist_node:recv/5` is therefore load-bearing for the handshake; do not "fix"
+  recv to return bare binaries without re-validating these matches.
 - Integration tests need a RabbitMQ broker: `config/sys.config` already points at
   `amqp://guest:guest@localhost:5672`. Mark broker-dependent suites so they can be
   skipped where no broker is present (e.g. `{require, rabbit, ...}` in CT, or a
@@ -525,7 +549,31 @@ Harness notes:
 - Multi-OTP-version interop is feasible locally: kerl builds exist for OTP 26.2.5 and
   28.5.0.4 (same cookie, different `-sname`s, same broker vhost).
 
+### Phase 0 status (as of commit `1201cce`, 2026-09-10)
+
+| Test | Unit part | Integration part | Where |
+|------|-----------|------------------|-------|
+| T1   | —          | pending (step 2, CT) | `test/amqp_dist_SUITE.erl` (to add) |
+| T2   | —          | pending (step 2, CT) | `test/amqp_dist_SUITE.erl` (to add) |
+| T3   | ✅ `send_pending/2` FIFO + empty-queue | pending (step 2) | `test/amqp_dist_eunit_tests.erl` |
+| T4   | ✅ `death_row/0,1` → `connection_closed` | pending (step 2) | `test/amqp_dist_eunit_tests.erl` |
+| T5   | —          | pending (step 2, CT) | `test/amqp_dist_SUITE.erl` (to add) |
+| T6   | ✅ no-acceptor / unknown-node fast path | pending (step 2) | `test/amqp_dist_eunit_tests.erl` |
+| T7   | ✅ complete (pure EUnit) | n/a | `test/amqp_dist_eunit_tests.erl` |
+
+### Definition of done for Phase 0
+
+- [ ] All of T1–T7 are committed and green on the current code, on OTP 26 and 28 (T1
+      cross-version at minimum), with and without a broker where applicable.
+  - [x] T7, T3-unit, T4-unit, T6-unit  (**done**, commit `1201cce`)
+  - [ ] T1, T2, T5, T3-int, T4-int, T6-int (step 2 — CT suite)
+- [ ] Each C/M/m fix branch starts from this green baseline and must keep T1–T7 green
+      (extending them where the fix changes observable behavior, e.g. C1 → T6 expiry
+      sub-case).
+
 ### T1. Handshake completes end-to-end
+
+Status: **pending — step 2 (CT suite).**
 
 Guards: `other_version = 5`, `this_flags = 0`, send/recv funs, getll/address/pre/post_nodeup,
 iolist send path.
@@ -546,6 +594,8 @@ iolist send path.
 
 ### T2. Simultaneous connect
 
+Status: **pending — step 2 (CT suite).**
+
 Guards: the handshake process model, `mark_pending` / `ok_simultaneous`, and
 `send_pending` as flush_controller analog.
 
@@ -556,6 +606,9 @@ Guards: the handshake process model, `mark_pending` / `ok_simultaneous`, and
 - Repeat N times (e.g. 10) to catch the race.
 
 ### T3. Pending-data flush
+
+Status: unit part ✅ (`send_pending_*` in `test/amqp_dist_eunit_tests.erl`);
+integration part pending (step 2).
 
 Tests `send_pending/2`, the AMQP analog of `flush_controller`/`controlling_process`.
 
@@ -569,6 +622,9 @@ Tests `send_pending/2`, the AMQP analog of `flush_controller`/`controlling_proce
   confirmation — target the `handshake` phase for the buffering assertion.)
 
 ### T4. Output loop and ticks
+
+Status: unit part ✅ (`death_row` cases in `test/amqp_dist_eunit_tests.erl`);
+integration part pending (step 2).
 
 Guards: `dist_ctrl_get_data → none → get_data_notification`, `mf_tick`/`mf_getstat`,
 `death_row`.
@@ -586,6 +642,8 @@ Guards: `dist_ctrl_get_data → none → get_data_notification`, `mf_tick`/`mf_g
   spawned process + monitor.
 
 ### T5. Controller/helper process spawning characteristics
+
+Status: **pending — step 2 (CT suite).**
 
 Guards the spawn opts (`{priority, max}`, `{message_queue_data, off_heap}`,
 `{fullsweep_after, 0}`) and the drop-to-`normal` transition after handshake.
@@ -605,6 +663,9 @@ Guards the spawn opts (`{priority, max}`, `{message_queue_data, off_heap}`,
 
 ### T6. `select/1`/`is_up/1` discovery semantics
 
+Status: unit part ✅ (no-acceptor / unknown-node fast path in
+`test/amqp_dist_eunit_tests.erl`); integration part pending (step 2).
+
 Guards `select ≡ is_up`.
 
 - EUnit (no broker): `amqp_dist:select(Node)` and `amqp_dist:is_up(Node)` return
@@ -617,23 +678,21 @@ Guards `select ≡ is_up`.
 
 ### T7. Encoding round-trip
 
+Status: ✅ complete — pure EUnit in `test/amqp_dist_eunit_tests.erl` (frame shapes,
+~1 MiB chunk, deep iolist, bare binary).
+
 Guards `encode/1`/`decode/1` for the working iolist send path (the data side of M2/M3).
 
 - Pure EUnit: `encode(iolist)` / `encode(binary)` / `decode(encode(...))` round-trip
   for the exact shapes dist_util passes `f_send` (e.g. `[<<$N, 0:64, 1:32, 2:32,
-  4:16>>, <<"node@host">>]`, `[$r, 0:32, <<1:128>>]`, `[$a, ...]`,
-  `[$s, "named:", <<4:16, "node"/binary>>, 0:32]`) and for a large binary chunk from
+  4:16>>, <<"node@host">>]`, `[$r, <<0:32>>, <<0:128>>]`, `[$a, <<0:128>>]`,
+  `[$s, "named:", <<4:16, "node">>, <<0:32>>]`) and for a large binary chunk from
   `dist_ctrl_get_data`. Assert byte-identical round-trip.
+  (The `named` frame is written with variables in `dist_util` —
+  `<<NameLen:16, NameBin/binary>>` — because a literal string cannot carry the
+  `/binary` type in bit syntax; the test approximates it with a constant.)
 - This test is the early-warning tripwire for M2 (should a bare binary ever reach the
   send path) and M3 (should chunk boundaries ever merge/leak).
-
-### Definition of done for Phase 0
-
-- All of T1–T7 are committed and green on the current code, on OTP 26 and 28 (T1
-  cross-version at minimum), with and without a broker where applicable.
-- Each C/M/m fix branch starts from this green baseline and must keep T1–T7 green
-  (extending them where the fix changes observable behavior, e.g. C1 → T6 expiry
-  sub-case).
 
 ---
 
