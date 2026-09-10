@@ -28,6 +28,13 @@
         ,pre_nodeup/1, post_nodeup/1
         ]).
 
+-ifdef(TEST).
+-export([encode/1
+        ,decode/1
+        ,send_pending/2
+        ]).
+-endif.
+
 -define(PHASE_CHECK_INTERVAL, 20000).
 
 %% Shared ETS table for per-link byte counters. `stats/1' reads directly

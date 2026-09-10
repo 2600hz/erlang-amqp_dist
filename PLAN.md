@@ -1,0 +1,653 @@
+# PLAN — amqp_dist review follow-up
+
+Status: DRAFT (from code review of `amqp_dist`, `amqp_dist_node`, `amqp_dist_acceptor`,
+`amqp_dist.hrl`; cross-checked against OTP 26/28 `dist_util`, `inet_tcp_dist`,
+`net_kernel` behavior).
+
+Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
+This document describes *where* each issue lives, *why* it matters, and *what needs to be
+investigated/validated* when addressing it. It deliberately does **not** prescribe fixes.
+
+Legend:
+
+- **C** — Critical: can permanently disable distribution or compromise the VM/cluster.
+- **M** — Major: breaks in realistic scenarios or violates the OTP dist contract.
+- **m** — Minor: robustness, shape, or performance nits.
+
+---
+
+## Summary table
+
+| ID | Sev | Area | One-line problem |
+|----|-----|------|------------------|
+| C1 | C | acceptor `best_node` + `expire` | `hd([])` crash on expired node kills the acceptor and everything on it; `is_up` never goes false |
+| C2 | C | data plane decode | `binary_to_term`/`binary_to_atom` on broker payloads before any cookie/auth check → VM-wide DoS, fake nodes |
+| C3 | C | acceptor `maybe_connect` | sign inversion + ms/µs mix makes auto-reconnect after disconnect never fire |
+| C4 | C | node channel recovery | dead per-node channel/queue (basic.cancel / channel DOWN) → dangling connection, no re-creation |
+| M1 | M | dist_util `f_send` contract | send path can return non-`ok`/`{error,_}` values → `case_clause` mid-handshake |
+| M2 | M | send framing | `list_to_binary(Packet)` is only accidentally safe; f_send may be given a bare binary |
+| M3 | M | recv framing | one-delivery-per-message assumption is load-bearing and unenforced |
+| M4 | M | `other_version` | hardcoded `5` is dead weight (field never read by dist_util) |
+| M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity |
+| m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime |
+| m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` |
+| m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall |
+| m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) |
+| m5 | m | teardown | `close/1` no-op; acceptor not linked to net_kernel |
+| m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver |
+| m7 | m | config | `.app.src` env defaults disagree with `default_value/1` |
+
+---
+
+## C1 — `best_node/1` crashes the acceptor on an expired node; `is_up` never goes false
+
+Where to look:
+
+- `src/amqp_dist_acceptor.erl`
+  - `best_node/1` (~line 357): `hd(lists:sort(... maps:get(uris, Map, #{})))`
+  - `handle_call({connection, Node}, ...)` (~line 117): calls `best_node` with no try/catch
+  - `expire_node/2` (~line 321), `expire_connection/3` (~line 328): note `expire_node`
+    keeps the `Node` key with an *empty* `uris` map when all connections expire
+  - `is_up` path (~line 106): only checks map key presence
+
+Why it matters:
+
+- The `expire` timer (`handle_info(expire, ...)`, ~line 197) empties a node's `uris` but
+  never removes the node itself. `is_up/1` therefore returns `true` forever for a dead
+  node, and `amqp_dist:select/1` (which delegates to `is_up`) keeps claiming reachability.
+- The next connect to that dead node reaches `handle_call({connection, Node})` →
+  `best_node/1` → `hd([])` → `badarg` crash. The acceptor is a single un-supervised
+  gen_server hosting **all** broker connections, consumers, heartbeat timers, and the
+  node map. Nothing restarts it. Distribution is permanently down until VM restart.
+- Catches in `call_ctrlr`/`is_up` do not protect the acceptor itself; the crash is in
+  `handle_call`.
+
+Caveats / things to validate:
+
+- What should `is_up`/`select` mean after a node's last connection expires? (There may be
+  valid reasons to keep a "known node" entry separate from a "reachable node" entry.)
+- Race: heartbeat arrival vs expiry vs concurrent connect — is `{connection, Node}`
+  reachable while `uris` is empty, and how should it respond (`{error, not_available}`)?
+- Consider whether `expire_node` should drop nodes entirely, and what the `nodes()`
+  / auto-connect logic then needs.
+- Think about restart semantics of the acceptor gen_server (currently started with
+  `gen_server:start`, no supervisor): is a supervised/restartable owner required?
+- Validation: unit test `best_node`/expire with an empty `uris`; integration test two
+  nodes where one stops heartbeating and a connect is attempted afterward.
+
+---
+
+## C2 — Unsafe decoding of broker payloads before any authentication
+
+Where to look:
+
+- `src/amqp_dist_node.erl`
+  - `decode/1` (~line 303): `binary_to_term(base64:decode(Bin))` — called on **every**
+    AMQP delivery (init, handshake, connected phases), including while `phase = init`
+    before any cookie check
+- `src/amqp_dist_acceptor.erl`
+  - heartbeat handling (~line 160): `binary_to_atom(Id, utf8)` on untrusted
+    `correlation_id`
+  - connect handling (~line 195): `binary_to_atom(NodeId, utf8)` then `decode(Payload)`
+  - `decode/1` (~line 586)
+- Cookie protection (`auth:get_cookie`/`dist_util` challenge) only covers the *handshake
+  stage* — node discovery heartbeats and `{amqp_dist, connect}` control frames are not
+  authenticated at all. Any AMQP client with access to the broker/vhost can publish to
+  the bound queue or the headers exchange.
+
+Why it matters:
+
+- `binary_to_term/1` creates atoms and can allocate arbitrary structures; an attacker (or
+  a misbehaving peer/client) can exhaust the global atom table (never reclaimed) or
+  trigger large allocations — VM-level DoS. `binary_to_term` with the `safe` option
+  exists precisely to prevent this (no atom creation, no funs).
+- `binary_to_atom/2` on unique attacker-supplied names is an unbounded atom-creation
+  sink; the safe `binary_to_existing_atom/2` is the usual alternative.
+- A spoofed `{amqp_dist, connect}` starts a handshake that (cookie-bound) will fail, but
+  still consumes process/resources and can abuse the accept path.
+
+Caveats / things to validate:
+
+- What is the actual trust boundary intended? (Broker credentials == trust? RabbitMQ
+  TLS/vhost/ACL?) The decision affects whether control-channel authentication is needed
+  in addition to dist-cookie.
+- Where exactly must decoding be gated: control frames vs per-node data frames?
+- `binary_to_term` options: `safe` prevents atom creation, but what about
+  `binary_to_existing_atom` semantics for node names in heartbeats (nodes are
+  discovered; their atoms must be created *somewhere* — but bounded/first-seen via
+  handshake vs open-ended heartbeat?).
+- Any requirement to bound payload size before decode (memory DoS via oversized frame)?
+- Validation: fuzz/deliver malformed payloads to the consume path; attempt
+  atom-bombing.
+
+---
+
+## C3 — `maybe_connect/3` auto-reconnect never fires (sign + unit bug)
+
+Where to look:
+
+- `src/amqp_dist_acceptor.erl`
+  - `maybe_connect/3` (~line 621): `ElapsedInSeconds = (ConnectedAt - Now) div ?microseconds_in_second`
+    with `Now = erlang:monotonic_time(microsecond)`
+  - `update_uri_downtime/1` (~line 697): first clause stores
+    `connected_at = erlang:monotonic_time(millisecond)`; empty-map clause uses `microsecond`
+  - `update_uri_uptime/1` (~line 709): uses `microsecond`
+
+Why it matters:
+
+- `ConnectedAt` is a *past* timestamp, so `ConnectedAt - Now` is negative; the condition
+  `ElapsedInSeconds > ?min_uptime_on_reconnect` (20) is permanently false after the first
+  disconnect → the throttled auto-reconnect branch is dead code.
+- There is also a millisecond-vs-microsecond inconsistency between
+  `update_uri_downtime` clauses, so values are 1000× off depending on history.
+- Net effect: reconnection after a broker/node outage relies only on the unconditional
+  first-discovery path; the carefully-designed uptime/downtime backoff is not doing its
+  job.
+
+Caveats / things to validate:
+
+- Decide the canonical time unit (monotonic microsecond vs millisecond) for all
+  `update_uri_*` bookkeeping; verify both clauses and both directions (connect timestamp
+  written at start vs end — note `update_uri_downtime` is called with the *new* value in
+  `handle_info({started,...})` while `remove/3` calls `update_uri_uptime`).
+- The intended semantics: "elapsed since last disconnect", with uptime/downtime factors
+  and max caps — needs a clear definition of when the clock starts.
+- Sign: is elapsed `Now - ConnectedAt`? Re-derive the backoff intent from the original
+  design (staggered reconnect after total broker outage).
+- Validation: simulate a disconnect/reconnect cycle and observe `maybe_connect` firing;
+  unit-test the arithmetic with controlled timestamps.
+
+---
+
+## C4 — No recovery for a dead per-node AMQP channel/queue
+
+Where to look:
+
+- `src/amqp_dist_node.erl`
+  - `handle_info(#'basic.cancel'{}, ...)` (~line 184): ignored (noreply)
+  - `handle_info({'DOWN', ChannelRef, ...})` (~line 254): sets `heartbeat => false`,
+    keeps running
+  - `handle_info({'DOWN', ConnectionRef, ...})` (~line 259): stops (only tear-down path)
+- `src/amqp_dist_acceptor.erl`
+  - channel/queue setup only in `start_amqp`/`open_channel` at broker-start
+  - reconnect machinery (`{reconnect,...}`, `remove/3`, `start_broker`) re-creates broker
+    *connections*, not per-node channels/queues
+
+Why it matters:
+
+- Broker restart, queue deletion, or server-initiated cancel leaves the `amqp_dist_node`
+  gen_server alive and marked "connected" but with no consumer. Messages stop flowing;
+  detection waits on `net_tick_timeout`; then the node disappears from `erlang:nodes()`.
+- Nothing re-opens the channel or re-declares/re-binds the exclusive queue, and the
+  broken discovery/connect path (C1/C3) has to work first anyway before a new
+  `amqp_dist_node` could be started.
+
+Caveats / things to validate:
+
+- Distinguish "channel died" from "connection died" from "consumer cancelled" — each may
+  need different handling (re-open channel vs re-establish broker connection vs
+  re-declare queue).
+- `basic.cancel` (server-initiated) vs `basic.cancel_ok` (client-initiated, currently
+  stops the node) — is stopping on client-initiated cancel correct? What does
+  `stop_node/1` do if the channel is already dead?
+- What should the dist controller (`dist_cntrlr_*`) observe so net_kernel tears the
+  connection down promptly (e.g. `{amqp_closed,...}`/`{tcp_closed,...}` messages the
+  controller/input loops already handle)?
+- Validation: integration test broker restart with two connected nodes; assert node
+  re-discovery/reconnect within a bounded time.
+
+---
+
+## M1 — `f_send` return contract can be violated mid-handshake
+
+Where to look:
+
+- `src/amqp_dist.erl` ~line 364: `{Ref, From, {send, Packet}}` →
+  `amqp_dist_node:send(Pid, list_to_binary(Packet))`, reply is whatever `send/2` returns
+- `src/amqp_dist_node.erl` `handle_call({send, Data}, ...)` (~line 118): replies with the
+  raw `amqp_channel:call/3` result
+- OTP reference: `dist_util.erl` `to_port/3` matches exactly
+  `{error, closed}`, `{error,_}`, or `ok`; anything else is a `case_clause` crash in the
+  handshake process
+
+Why it matters:
+
+- `amqp_channel:call/3` can return non-`ok` atoms (e.g. `closing`, `blocked` during
+  publisher flow control) or `{error, ...}` shapes beyond what dist_util expects.
+- During handshake this crashes `do_setup`/`do_accept` with a `case_clause` instead of a
+  clean `{error, ...}` → net_kernel sees an abnormal exit, and recovery is less clean.
+- `{error, closed}` has special meaning in `to_port`: it self-delivers
+  `{tcp_closed, Socket}` so the connection teardown path runs. That semantic is
+  currently not modeled.
+
+Caveats / things to validate:
+
+- Decide the canonical f_send return vocabulary for this carrier: `ok | {error, Reason}`.
+- Decide how "connection is going away" is surfaced (the `{error, closed}` convention)
+  and how it maps to AMQP channel/connection state.
+- Whether `amqp_dist_node` should normalize channel results before replying, or the
+  controller should translate.
+- Validation: unit test the send fun's replies against the shapes `to_port` accepts.
+
+---
+
+## M2 — `list_to_binary(Packet)` is only accidentally safe
+
+Where to look:
+
+- `src/amqp_dist.erl` ~line 364
+- OTP reference: `dist_util` builds f_send args as iolists, e.g.
+  `[<<$N, Flags:64, Creation:32, NameLen:16>>, NodeName]`,
+  `[$r, ?int32(Challenge), Digest]`, `[$s|atom_to_list(Stat)]`
+
+Why it matters:
+
+- Today every `f_send` argument is an iolist, so `list_to_binary/1` works. But the
+  `f_send` contract is `gen_tcp:send/2` semantics — iolist **or binary** — and
+  `list_to_binary(Binary)` raises `badarg`. Any future OTP change or internal call
+  passing a single binary (or the code being reused) fails.
+- `iolist_to_binary/1` also accepts bare binaries (and unicode chars are irrelevant
+  here), so it is the safer normalization.
+
+Caveats / things to validate:
+
+- Confirm the actual input shape seen at runtime (add a probe/log).
+- Note the payload is term-encoded before publishing anyway, so normalization choice has
+  no on-the-wire effect; it is purely about not crashing.
+- Validation: a small unit test calling the send fun with a binary, an iolist, and a
+  deep iolist.
+
+---
+
+## M3 — one-delivery-per-handshake-message assumption is unenforced
+
+Where to look:
+
+- `src/amqp_dist_node.erl` `recv/5` (~line 309): pops **one** queued term per
+  `gen_server:call(Pid, recv, 'infinity')` and, with `Length = 0`, returns after the
+  first chunk (`Collected > 0`)
+- `src/amqp_dist.erl` `recv_fun/0` (~line 274)
+- OTP reference: all `f_recv` call sites use `(Socket, 0, infinity)` and pattern-match a
+  complete message in one `{ok, Data}` (e.g. `recv_name`, `recv_challenge_new`,
+  `recv_challenge_reply`); surplus bytes would be silently dropped, corrupting the
+  handshake
+
+Why it matters:
+
+- Correctness currently rests on the invariant "one AMQP delivery == one handshake
+  message". If RabbitMQ ever batches/coalesces, or a foreign/non-byte term appears in
+  the queue (see C2), the `recv` accumulation path can merge surplus bytes into one
+  `{ok, Data}` and the surplus is discarded → desynchronized handshake.
+- The `Length > 0` accumulation path (which is the dangerous one) is dead code on
+  OTP 26+ but present and untested.
+
+Caveats / things to validate:
+
+- Decide whether to enforce "return exactly one chunk" semantics explicitly, or add
+  framing/validation that a returned chunk is a flat byte-string of a whole message.
+- `{ok, Data}` clauses only match list or binary; anything else (a decoded non-byte
+  term, see C2) crashes the controller with `case_clause`.
+- Consider whether `binary_to_list` on an oversized chunk is acceptable (memory).
+- Validation: handshake interop test across OTP 26/27/28 peers; broker-level test with
+  message batching/flow control.
+
+---
+
+## M4 — `other_version = 5` is dead weight
+
+Where to look:
+
+- `src/amqp_dist.erl` `do_setup/6` (~line 186): `other_version = 5` in `#hs_data{}`
+- OTP reference: `dist_util` (10.6.3.3) never reads `#hs_data.other_version`; protocol
+  version/flags come from the `'N'`/`'n'` frames (`recv_complement`, flag negotiation)
+
+Why it matters:
+
+- Not a bug today (harmless no-op), but it implies a compatibility responsibility the
+  code doesn't actually have. It may mislead future readers into believing version gating
+  exists.
+- If OTP ever starts reading/using the field, hardcoding `5` could matter.
+
+Caveats / things to validate:
+
+- Verify against the target OTP minimum (26) and current (28) that the field stays
+  unused; decide whether to keep the field and document it, or remove it.
+- The real compatibility surface is flag negotiation and `recv_complement` for old
+  `'n'` senders (pre-OTP-25) — confirm whether the AMQP carrier needs to support old
+  peers at all.
+
+---
+
+## M5 — Missing `address/0`; constant `Creation = 3` in `listen/1`
+
+Where to look:
+
+- `src/amqp_dist.erl`
+  - exports (~line 15): no `address/0`
+  - `listen/1` (~line 86): returns `Creation = 3` constant; `create_acceptor/1`
+- OTP reference: `net_kernel.erl` `start_protos_no_listen` calls `Mod:address(Host)`
+  catching `undef`, then `Mod:address()`; a missing `address/0` re-raises and aborts
+  boot. `start_protos_listen` uses the `Creation` returned by `listen/1` via
+  `set_node`.
+
+Why it matters:
+
+- `-dist_listen false` / dynamic node-name boots go through `start_protos_no_listen`
+  and would crash at boot with an uncaught `undef`.
+- Constant `Creation=3` means a restarted node with the same name reuses the same
+  creation; inet gets a fresh per-slot creation from epmd. Stale pids/refs/ports from a
+  previous incarnation can keep matching after restart, weakening identity/aliasing
+  guarantees (low severity for a broker-mediated topology, but worth deciding).
+
+Caveats / things to validate:
+
+- Is dynamic/hidden-node (`-proto_dist amqp` without `-name`, or `-dist_listen false`)
+  a supported configuration for this carrier? If not, the missing `address/0` is
+  acceptable but should be documented.
+- `listen/1`'s `Creation` interacts with net_kernel `set_node/2` — confirm what value
+  makes sense for a broker topology (any value is accepted today; only stability across
+  restarts is at stake).
+- Validation: boot a node with `-proto_dist amqp -dist_listen false`; restart test for
+  same-name nodes.
+
+---
+
+## m1 — 5 s default gen_server timeouts inside the handshake path
+
+Where to look:
+
+- `src/amqp_dist_node.erl` `send/2`, `recv/3`, `setup/1` use `gen_server:call` with
+  default 5 s timeouts
+- `src/amqp_dist.erl` `dist_cntrlr_setup_loop` `{send,...}`/`{recv,...}` handlers
+- OTP reference: `net_kernel` setup timer default `?SETUPTIME = 7000` ms
+
+Why it matters:
+
+- A slow broker (flow control, GC pause) can abort the handshake at 5 s even though the
+  handshake timer allows more; behavior is inconsistent with the configured
+  `net_setuptime`.
+- `recv/3` uses `'infinity'` internally but the caller-provided timeout is what
+  dist_util cares about; make sure effective deadlines are coherent.
+
+Caveats: decide whether timeouts should derive from remaining setup time; validate with
+a throttle-delayed broker.
+
+## m2 — `getopts/2` returns the wrong shape
+
+Where to look:
+
+- `src/amqp_dist.erl` `getopts/2` (~line 263): returns `[]`
+- OTP reference: `inet:getopts/2` returns `{ok, Opts}`; net_kernel relays it through
+
+Why it matters:
+
+- Tools calling `net_kernel:getopts(Node, Opts)` will pattern-match `{ok, _}` and
+  misbehave.
+
+Caveats: decide whether to return `{ok, []}`/`{ok, Opts}` or keep `[]` and document
+the divergence; check what callers actually use.
+
+## m3 — Delivery guarantees: `no_ack` + ignored handshake `basic.return`
+
+Where to look:
+
+- `src/amqp_dist_node.erl`
+  - `consume_queue/1` (~line 406): `no_ack = true`
+  - `handle_info(#'basic.return'{}, ...)` (~lines 172–178): during handshake there is no
+    receiver, so returns are dropped and the handshake stalls until the
+    `terminate_if_phase` watchdog (20 s, `?PHASE_CHECK_INTERVAL` set at ~line 430)
+  - `publish/2` (~line 44): `mandatory = true` — unroutable publishes produce returns
+- `src/amqp_dist_acceptor.erl` `handle_info(#'basic.return'{}, ...)` (~line 237):
+  ignored
+
+Why it matters:
+
+- `no_ack` means any delivery lost between broker and the controller (channel failure,
+  consumer spawn) is silently dropped.
+- `basic.return` semantics depend on phase: before `nodeup`, a return means the remote
+  queue isn't there yet (simultaneous startup) and dropping it hangs the handshake;
+  after `nodeup`, a single spurious return kills a working connection via
+  `{amqp_closed,...}` (the node's return handler forwards it). This asymmetry is a
+  likely source of both startup hangs and spurious disconnects.
+
+Caveats: decide intent per phase (retry with backoff vs teardown vs ignore); consider
+that return handling currently depends on registered return handler being the node
+gen_server itself. Validation: two nodes starting simultaneously; broker restart during
+handshake.
+
+## m4 — Per-message encoding overhead
+
+Where to look:
+
+- `src/amqp_dist_node.erl` `encode/1`/`decode/1` (~lines 300–306): every dist frame is
+  wrapped as `base64(term_to_binary(...))` (~1.4× size + 2–3 copies each way), and
+  `byte_size/1` accounting in `publish/2`/tick
+- Note: this also applies to heartbeat/control frames in `amqp_dist_acceptor`
+
+Caveats: performance/latency, not correctness; only worth addressing if throughput is a
+goal. Consider whether the indirection exists for observability and what the wire format
+should be.
+
+## m5 — Teardown: `close/1` is a no-op; acceptor not linked to net_kernel
+
+Where to look:
+
+- `src/amqp_dist.erl` `close/1` (~line 197): only logs
+- `src/amqp_dist_acceptor.erl` `start/2` uses `gen_server:start` (not `start_link`);
+  `init` links `Kernel`
+- OTP reference: `net_kernel` calls `Mod:close(Listen)` on shutdown and listen failure
+
+Why it matters:
+
+- On net_kernel stop/failure, broker connections, consumers, heartbeat timers, and the
+  node map are not cleaned up; the acceptor may outlive distribution and keep
+  publishing/consuming.
+
+Caveats: decide the shutdown ordering (stop heartbeats → cancel consumers → close
+channels → close connections) and who owns it; the existing `stop_amqp` machinery is the
+model. Validate with `init:stop()` while nodes are connected.
+
+## m6 — `handle_cast(tick, phase = handshake)` flips to connected with no receiver
+
+Where to look:
+
+- `src/amqp_dist_node.erl` ~line 154: `handle_cast(tick, #{phase := handshake, ...})`
+  logs "connected" and recurses with `phase = connected`
+
+Why it matters:
+
+- If a tick arrives during handshake, the phase silently becomes `connected`, after
+  which handshake deliveries are routed to `Receiver` (still undefined) and crash the
+  gen_server. Latent today (ticks normally start after `con_loop`), but a footgun; the
+  explicit `handshake_complete` transition should be the only path to `connected`.
+
+Caveats: verify tick sources (`amqp_dist:tick_fun` → `TickHandler ! tick`); decide
+whether ticks during handshake should be ignored or queued.
+
+## m7 — Configuration defaults disagree between `.app.src` and `default_value/1`
+
+Where to look:
+
+- `src/amqp_dist.app.src` env: `heartbeat_period_ms 30000`, `heartbeat_timeout_ms 45000`,
+  `pause_before_reconnect_ms 3500`, `connection_timeout_ms 10000`,
+  `server_call_timeout_ms 750`
+- `src/amqp_dist_acceptor.erl` `default_value/1` (~line 726): `heartbeat_period_ms 45000`,
+  `heartbeat_timeout_ms 60000`, `pause_before_reconnect_ms 15000`
+
+Why it matters:
+
+- Behavior silently flips depending on whether the app is loaded/started with its env:
+  heartbeat frequency and timeout detection differ by 1.5×. Operators tuning `.app.src`
+  will get different results than those relying on defaults.
+
+Caveats: pick one canonical source; note that `parameter/1` reads `application:get_env`
+with `default_value` fallback, so both must agree. Also note `CONNECTION_TIMEOUT` macro
+is defined but unused.
+
+---
+
+## Verified non-issues (checked against OTP references, do not re-litigate)
+
+- **`other_version = 5`** (see M4): functionally harmless today.
+- **Handshake process model**: running `dist_util:handshake_*` from the spawned
+  setup/accept process while `f_send`/`f_recv` route through the controller mirrors the
+  gen_tcp_dist reference; `send_pending` is the AMQP analog of `flush_controller`.
+- **Output loop**: `dist_ctrl_get_data → none → get_data_notification` loop and calling
+  a (synchronous) publish from it match the reference pattern (`alt_dist`/`gen_tcp_dist`);
+  dist data is a flat binary.
+- **`this_flags = 0`** in `#hs_data{}`: same as `inet_tcp_dist`; dist_util recomputes
+  from `erts_internal:get_dflags()`.
+- **Spawn opts `{priority, max}` + `{message_queue_data, off_heap}` +
+  `{fullsweep_after, 0}`**: consistent with `dist_util:net_ticker_spawn_options`.
+- **`select/1 ≡ is_up/1`**: acceptable for a broker/discovery topology (but see C1 for
+  the staleness bug inside `is_up`).
+
+---
+
+## Phase 0 — Regression tests for the verified working paths (do first)
+
+Purpose: the behaviors below are currently correct (per OTP `alt_dist` semantics) but
+unlocked by code. Before touching any of the C/M/m issues, write tests that pin these
+paths down, so issue fixes cannot silently regress them. **This work comes first.** Each
+test should be green against the current code before any fix branch starts, and re-run
+after every fix.
+
+Harness notes:
+
+- No test infrastructure exists yet. Add a `test/` directory (EUnit for unit-level,
+  Common Test for multi-node scenarios) and wire via `rebar.config`; `cover_enabled`
+  is already set. Vendor `./rebar3` is broken — use the system `rebar3` on PATH
+  (`/home/james/.local/bin/rebar3`).
+- Integration tests need a RabbitMQ broker: `config/sys.config` already points at
+  `amqp://guest:guest@localhost:5672`. Mark broker-dependent suites so they can be
+  skipped where no broker is present (e.g. `{require, rabbit, ...}` in CT, or a
+  `broker_up/0` guard in EUnit).
+- Multi-OTP-version interop is feasible locally: kerl builds exist for OTP 26.2.5 and
+  28.5.0.4 (same cookie, different `-sname`s, same broker vhost).
+
+### T1. Handshake completes end-to-end
+
+Guards: `other_version = 5`, `this_flags = 0`, send/recv funs, getll/address/pre/post_nodeup,
+iolist send path.
+
+- Two amqp_dist nodes connect: start both with
+  `-proto_dist amqp -no_epmd -name node0X@host -setcookie ... -config config/sys.config`,
+  wait ≤ ~10 s, assert `erlang:nodes()` on each includes the other, and a plain
+  `erlang:send`/`rpc:call` round-trip succeeds.
+- Assert `net_kernel:get_node_info(Peer)` shows `{address, #net_address{family =
+  amqp, protocol = amqp}}` and `state = up` — exercises `f_address`/`f_getll` +
+  `do_setnode`.
+- Repeat with <OTP 26 node> ↔ <OTP 28 node> (if both ends are amqp_dist): asserts
+  dist_util flag negotiation (mandatory flags, `'N'` challenge) does not depend on
+  `other_version`/`this_flags` values. If cross-version fails, that failure is the
+  finding — record it before changing anything.
+- Repeat with the *initiator stopped first, then acceptor* (both `accept` and
+  `setup` paths) to pin down symmetrical handshake.
+
+### T2. Simultaneous connect
+
+Guards: the handshake process model, `mark_pending` / `ok_simultaneous`, and
+`send_pending` as flush_controller analog.
+
+- Start both nodes at the same time so each side's `do_setup` races the other's
+  accept path. Assert exactly one connection survives (`nodes()` lists the peer once),
+  stays up, and messages flow afterward. This is the scenario where lost handshake
+  data would show up.
+- Repeat N times (e.g. 10) to catch the race.
+
+### T3. Pending-data flush
+
+Tests `send_pending/2`, the AMQP analog of `flush_controller`/`controlling_process`.
+
+- Pure EUnit test (no broker): call `amqp_dist_node:send_pending/2` with a queue of
+  items and a test receiver process; assert all items arrive as `{data, Pid, Value}`
+  in FIFO order, and that an empty queue returns `ok` without messages.
+- Integration corollary: with `amqp_dist_node` in `handshake` phase, deliver AMQP
+  messages while `Receiver` is unset (they are queued in `data`); then register the
+  receiver; assert the buffered data is flushed via `send_pending` in order and none
+  is lost. (Note: in `init` phase the first delivery is consumed as the connect
+  confirmation — target the `handshake` phase for the buffering assertion.)
+
+### T4. Output loop and ticks
+
+Guards: `dist_ctrl_get_data → none → get_data_notification`, `mf_tick`/`mf_getstat`,
+`death_row`.
+
+- After T1's connection is up, push a burst of small messages and a few large ones
+  (e.g. 1 MB binary) through `erlang:send`/`rpc:cast`; assert both directions deliver
+  intact (no loss, no corruption) — pins the output loop + input `dist_ctrl_put_data`
+  path and the per-chunk publish/merge behavior.
+- Idle test: hold the connection with no traffic for > `net_ticktime` (default 60 s,
+  use a shorter `-kernel net_ticktime 10`); assert the peer is *not* dropped — ticks
+  flow through `tick_fun` → `TickHandler` → `amqp_dist_node:cast(tick)` and
+  `getstat` returns `{ok, R, W, false}` (the shape `con_loop`'s `send_tick` expects).
+- Unit: `death_row/1`/`death_row()/0` terminate with `connection_closed` after the
+  bounded wait (and never exit `normal` from the `normal` clause); assert via a
+  spawned process + monitor.
+
+### T5. Controller/helper process spawning characteristics
+
+Guards the spawn opts (`{priority, max}`, `{message_queue_data, off_heap}`,
+`{fullsweep_after, 0}`) and the drop-to-`normal` transition after handshake.
+
+- After a connection is up, introspect the dist controller, input handler, and tick
+  handler processes (find via `erlang:processes()` / acceptor state, or track the
+  pids from `spawn_dist_cntrlr`):
+  - during handshake: `process_info(Pid, priority) =:= max`;
+  - after `handshake_complete`: controller priority drops back to `normal`
+    (`process_flag(priority, normal)` in `dist_cntrlr_setup_loop`), while the input
+    handler stays detached;
+  - `process_info(Pid, message_queue_data) =:= off_heap` and
+    `process_info(Pid, garbage_collection)` reports `fullsweep_after = 0` on those
+    processes.
+- This pins the OTP-aligned memory/priority policy so a future "optimization" doesn't
+  silently revert it.
+
+### T6. `select/1`/`is_up/1` discovery semantics
+
+Guards `select ≡ is_up`.
+
+- EUnit (no broker): `amqp_dist:select(Node)` and `amqp_dist:is_up(Node)` return
+  `false` when the acceptor is not running or the node is unknown.
+- Integration: after T1, `amqp_dist:is_up(Peer)` is `true` and `amqp_dist:select(Peer)`
+  is `true`; for an unknown node both are `false`.
+- NOTE: this pins the *current* semantics only. C1 makes these go stale for dead
+  nodes; the C1 fix must keep these tests' *fast-path* behavior while adding expiry.
+  Do not "fix" the tests to match C1 until C1 lands.
+
+### T7. Encoding round-trip
+
+Guards `encode/1`/`decode/1` for the working iolist send path (the data side of M2/M3).
+
+- Pure EUnit: `encode(iolist)` / `encode(binary)` / `decode(encode(...))` round-trip
+  for the exact shapes dist_util passes `f_send` (e.g. `[<<$N, 0:64, 1:32, 2:32,
+  4:16>>, <<"node@host">>]`, `[$r, 0:32, <<1:128>>]`, `[$a, ...]`,
+  `[$s, "named:", <<4:16, "node"/binary>>, 0:32]`) and for a large binary chunk from
+  `dist_ctrl_get_data`. Assert byte-identical round-trip.
+- This test is the early-warning tripwire for M2 (should a bare binary ever reach the
+  send path) and M3 (should chunk boundaries ever merge/leak).
+
+### Definition of done for Phase 0
+
+- All of T1–T7 are committed and green on the current code, on OTP 26 and 28 (T1
+  cross-version at minimum), with and without a broker where applicable.
+- Each C/M/m fix branch starts from this green baseline and must keep T1–T7 green
+  (extending them where the fix changes observable behavior, e.g. C1 → T6 expiry
+  sub-case).
+
+---
+
+## Suggested validation harness (cross-cutting)
+
+The following are not fixes, but verification steps to run as issues are addressed:
+
+1. Two-node cluster (`node01`, `node02` via `-proto_dist amqp -no_epmd -name ...
+   -setcookie ... -config config/sys.config`): confirm `nodes().`, message passing.
+2. Kill one node's broker connection; observe discovery expiry, `is_up`, reconnect
+   timing (C1/C3).
+3. Restart the broker with nodes connected (C3/C4).
+4. Simultaneous startup of both nodes with staggered broker availability (m3).
+5. Publish malformed/foreign payloads to a node's queue from a raw AMQP client (C2).
+6. `init:stop()`/net_kernel stop with active connections (m5).
+7. Run with `heartbeat_labels` filtered and unfiltered; compare defaults from `.app.src`
+   vs unloaded-environment behavior (m7).

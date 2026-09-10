@@ -43,6 +43,12 @@
         ,do_setup/6
         ]).
 
+-ifdef(TEST).
+-export([death_row/0
+        ,death_row/1
+        ]).
+-endif.
+
 -import(error_logger,[error_msg/2]).
 
 -record(fake_socket, {read = 0,

@@ -2,3 +2,5 @@ ebin
 _build/
 rebar3.*
 doc/*.tex
+erl_crash.dump
+rebar3.crashdump
