@@ -18,6 +18,7 @@
 %% API functions
 %% ====================================================================
 -export([start/2]).
+-export([ensure_started/2]).
 
 -export([add_broker/1, add_broker/2]).
 -export([parameter/1, set_parameter/2]).
@@ -25,6 +26,13 @@
 -export([is_up/1, connect/1, accept/1]).
 -export([stop/0, stop/1]).
 -export([acceptor/1, acceptor/2]).
+
+-ifdef(TEST).
+-export([best_node/1
+        ,node_reachable/1
+        ,expire/1
+        ]).
+-endif.
 
 -define(CONNECTION_TIMEOUT, parameter(connection_timeout_ms)).
 -define(HEARTBEAT_PERIOD, parameter(heartbeat_period_ms)).
@@ -44,6 +52,39 @@
 
 start(Kernel, Name) ->
     gen_server:start({local, ?MODULE}, ?MODULE, [Kernel, Name], []).
+
+%% C1 (PLAN.md): the acceptor is un-supervised and nothing restarts it on
+%% crash; net_kernel never re-runs Mod:listen/1. This is the restart hook:
+%% start the acceptor by registered name if it is not already running, and
+%% return {ok, Pid} either way. The accept loop (amqp_dist:start_accept/2)
+%% uses it to self-heal when the acceptor dies (see C1).
+ensure_started(Kernel, Name) ->
+    case whereis(?MODULE) of
+        undefined -> start_acceptor(Kernel, Name);
+        Pid ->
+            case is_process_alive(Pid) of
+                true -> {ok, Pid};
+                false ->
+                    timer:sleep(50),
+                    ensure_started(Kernel, Name)
+            end
+    end.
+
+start_acceptor(Kernel, Name) ->
+    case start(Kernel, Name) of
+        {ok, Pid} ->
+            {ok, Pid};
+        {error, {already_started, Pid}} ->
+            %% tiny race: another ensure_started won; adopt its pid if alive
+            case is_process_alive(Pid) of
+                true -> {ok, Pid};
+                false ->
+                    timer:sleep(50),
+                    start_acceptor(Kernel, Name)
+            end;
+        Error ->
+            Error
+    end.
 
 add_broker({Label, Uri}) ->
     add_broker(Label, Uri);
@@ -109,7 +150,7 @@ handle_call({acceptor, Acceptor}, _From, State) ->
 handle_call({is_up, Node}, _From, #{nodes := Nodes} = State) ->
     case maps:get(Node, Nodes, undefined) of
         undefined -> {reply, false, State};
-        _ ->  {reply, true, State}
+        Map -> {reply, node_reachable(Map), State}
     end;
 
 handle_call({connection, Node}, _From, #{nodes := Nodes, connections := Connections} = State) ->
@@ -117,15 +158,23 @@ handle_call({connection, Node}, _From, #{nodes := Nodes, connections := Connecti
         undefined ->
             {reply, {error, not_available}, State};
         Map ->
-            {Uri, #{queue := Queue}} = best_node(Map),
-            case maps:get(Uri, Connections, undefined) of
-                undefined -> {reply, {error, no_connection}, State};
-                #{connection := Pid, connection_label := Label} ->
-                    case is_process_alive(Pid) of
-                        true -> {reply, {ok, {Pid, Label, Queue}}, State};
-                        false -> {reply, {error, no_connection}, State}
-                    end;
-                _Else -> {reply, {error, no_connection}, State}
+            %% C1: a node entry can (transiently, before the next expire
+            %% tick) carry an empty `uris` map; best_node/1 must never
+            %% crash the acceptor on it. Reply {error, not_available}, which
+            %% amqp_dist:do_setup/6 maps to ?shutdown(Node) (clean false).
+            case best_node(Map) of
+                {error, _Reason} = Error ->
+                    {reply, Error, State};
+                {Uri, #{queue := Queue}} ->
+                    case maps:get(Uri, Connections, undefined) of
+                        undefined -> {reply, {error, no_connection}, State};
+                        #{connection := Pid, connection_label := Label} ->
+                            case is_process_alive(Pid) of
+                                true -> {reply, {ok, {Pid, Label, Queue}}, State};
+                                false -> {reply, {error, no_connection}, State}
+                            end;
+                        _Else -> {reply, {error, no_connection}, State}
+                    end
             end
     end;
 
@@ -298,7 +347,13 @@ handle_info(_Info, State) ->
     ?LOG_DEBUG("unhandled message : ~p => ~p", [_Info, State]),
     {noreply, State}.
 
-terminate(_Reason, _State) ->
+terminate(_Reason, #{connections := Connections} = _State) ->
+    %% C1/m5: on acceptor shutdown stop the broker connections it owns so
+    %% a restart (ensure_started) does not leak the old ones. stop_amqp
+    %% tolerates dead pids/channels.
+    maps:foreach(fun(_Uri, Broker) ->
+                         catch stop_amqp(Broker#{no_cancel => true})
+                 end, Connections),
     ?LOG_INFO("amqp_dist acceptor terminated with reason : ~p", [_Reason]).
 
 code_change(_OldVsn, State, _Extra) ->
@@ -349,16 +404,35 @@ is_up(Node) ->
     end.
 
 connect(Node) ->
-    case gen_server:call(?MODULE, {connection, Node}) of
-        {ok, {ConnectionPid, Label, Queue}} -> amqp_dist_node:start(ConnectionPid, Label, Node, Queue, 'connect');
-        Error -> Error
+    %% C1: a dead acceptor must fail cleanly (setup exits via ?shutdown ->
+    %% connect_node false), not crash the do_setup process with noproc.
+    try gen_server:call(?MODULE, {connection, Node}) of
+        {ok, {ConnectionPid, Label, Queue}} ->
+            amqp_dist_node:start(ConnectionPid, Label, Node, Queue, 'connect');
+        Error ->
+            Error
+    catch
+        _:_ -> {error, not_available}
     end.
 
+%% C1: never crash on an empty `uris` map (hd([]) -> badarg used to kill
+%% the acceptor). Empty => {error, not_available}; otherwise the lowest
+%% latency entry. TEST-gated export lets the EUnit suite pin this.
 best_node(Map) ->
-    hd(lists:sort(fun best_node/2, maps:to_list(maps:get(uris, Map, #{})))).
+    case maps:to_list(maps:get(uris, Map, #{})) of
+        [] -> {error, not_available};
+        Uris -> hd(lists:sort(fun best_node/2, Uris))
+    end.
 
 best_node({_, #{latency := L1}}, {_, #{latency := L2}}) ->
     L2 > L1.
+
+%% C1: a node is "up" only while it has at least one live broker/uris
+%% entry. expire/1 drops empty-`uris` nodes entirely, so this is the
+%% defensive twin of that invariant (and keeps select/1 == is_up/1
+%% consistent even if an empty-uris entry ever appears transiently).
+node_reachable(Map) ->
+    maps:is_key(uris, Map) andalso map_size(maps:get(uris, Map, #{})) > 0.
 
 accept({Label, Node, Connection, Queue}) ->
     amqp_dist_node:start(Connection, Label, Node, Queue, 'accept').

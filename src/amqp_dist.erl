@@ -138,7 +138,10 @@ listen(Name) ->
 create_acceptor(Name) ->
     application:load(amqp_dist),
     init_send_mode(),
-    amqp_dist_acceptor:start(self(), Name).
+    %% C1: use the restartable ensure_started/2 (registered name) so the
+    %% net_kernel-driven accept-loop restart can also re-establish the
+    %% acceptor without a VM restart.
+    amqp_dist_acceptor:ensure_started(self(), Name).
 
 
 %% ------------------------------------------------------------
@@ -147,11 +150,41 @@ create_acceptor(Name) ->
 accept(Listen) ->
     spawn_opt(?MODULE, start_accept, [self(), Listen], [link, {priority, max}]).
 
+%% C1 (PLAN.md): the acceptor is un-supervised and net_kernel never re-runs
+%% Mod:listen/1, so a crashed acceptor used to be a permanent outage. This
+%% accept loop is the self-healing owner: it (re)starts the acceptor by
+%% registered name, registers itself with it, monitors it, and on 'DOWN'
+%% restarts + re-registers. It is itself restarted by net_kernel's
+%% accept_exit -> Mod:accept when it dies (accept/1 keeps the link).
 start_accept(Kernel, Listen) ->
-    amqp_dist_acceptor:acceptor(self()),
     accept_loop(Kernel, Listen).
 
 accept_loop(Kernel, Listen) ->
+    case ensure_acceptor(Kernel, Listen) of
+        {ok, _AcceptorPid, MRef} ->
+            accept_wait(Kernel, Listen, MRef);
+        Error ->
+            ?LOG_ERROR("amqp_dist accept loop: acceptor unavailable: ~p", [Error]),
+            timer:sleep(1000),
+            accept_loop(Kernel, Listen)
+    end.
+
+ensure_acceptor(Kernel, Listen) ->
+    #fake_socket{name = Name} = Listen,
+    case amqp_dist_acceptor:ensure_started(Kernel, Name) of
+        {ok, Pid} ->
+            case catch amqp_dist_acceptor:acceptor(self()) of
+                ok ->
+                    MRef = erlang:monitor(process, Pid),
+                    {ok, Pid, MRef};
+                _ ->
+                    exit(acceptor_unavailable)
+            end;
+        Error ->
+            Error
+    end.
+
+accept_wait(Kernel, Listen, MRef) ->
     receive
         {connection, Tag, Node, Connection, Queue} ->
             Kernel ! {accept, self(), {Tag, Node, Connection, Queue, Listen}, amqp, amqp},
@@ -161,6 +194,9 @@ accept_loop(Kernel, Listen) ->
                 {Kernel, unsupported_protocol} ->
                     exit(unsupported_protocol)
             end,
+            accept_wait(Kernel, Listen, MRef);
+        {'DOWN', MRef, process, _Pid, Reason} ->
+            ?LOG_WARNING("amqp_dist acceptor exited (~p); restarting", [Reason]),
             accept_loop(Kernel, Listen)
     end.
 

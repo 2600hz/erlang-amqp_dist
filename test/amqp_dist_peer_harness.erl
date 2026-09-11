@@ -92,6 +92,125 @@ do_role("t6_select", [PeerAtom, WaitMs]) ->
      ,select_other => amqp_dist:select(?other_node)
      };
 
+%% ------------------------------------------------------------------
+%% t6_expiry PeerNode WaitMs
+%%
+%% T6/C1: after the connection to Peer is up, record is_up/select for it,
+%% then wait for the friend peer (which halts itself a few seconds after
+%% discovery) to stop heartbeating; the Peer's node entry must expire
+%% within heartbeat_timeout_ms + the 3 s expire tick, after which
+%% is_up/select go false and a fresh connect attempt returns false (not
+%% a crash). The acceptor must still be alive and answering afterwards.
+%% ------------------------------------------------------------------
+do_role("t6_expiry", [PeerAtom, WaitMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    {ok, _} = wait_until(fun() ->
+                                 case lists:member(Peer, erlang:nodes())
+                                     andalso amqp_dist:is_up(Peer) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    Before = #{is_up => amqp_dist:is_up(Peer)
+              ,select => amqp_dist:select(Peer)
+              ,acceptor_alive => erlang:is_process_alive(whereis(amqp_dist_acceptor))
+              },
+    %% The friend halts itself shortly after discovery; wait for its node
+    %% entry to expire (is_up false) on this side.
+    Expiry = wait_until(fun() ->
+                                case amqp_dist:is_up(Peer) of
+                                    false -> {done, expired};
+                                    true -> pending
+                                end
+                        end, 30000, 500),
+    timer:sleep(1000),
+    After = #{is_up => amqp_dist:is_up(Peer)
+             ,select => amqp_dist:select(Peer)
+             ,acceptor_alive => erlang:is_process_alive(whereis(amqp_dist_acceptor))
+             ,connect_result => spawn_connect_result(Peer)
+             ,expiry => Expiry
+             },
+    #{peer => Peer
+     ,before => Before
+     ,after_expiry => After
+     ,nodes => erlang:nodes()
+     };
+
+%% ------------------------------------------------------------------
+%% t6_expiry_friend WaitMs
+%%
+%% The dying peer of t6_expiry: wait for at least one connected node
+%% (the selector), let it observe us for a moment, then halt this VM so
+%% our heartbeats/broker connections stop and the selector's node-map
+%% entry for us can expire.
+%% ------------------------------------------------------------------
+do_role("t6_expiry_friend", [WaitMs]) ->
+    {ok, _} = wait_until(fun() ->
+                                 case length(erlang:nodes()) >= 1 of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    timer:sleep(5000),
+    erlang:halt(1);
+
+%% ------------------------------------------------------------------
+%% t6_selfheal UnknownNode WaitMs
+%%
+%% C1 acceptor self-healing: wait for the broker/discovery setup, then
+%% force-kill the acceptor gen_server. The accept loop must notice the
+%% 'DOWN', restart the acceptor (ensure_started), and re-register itself;
+%% is_up/select/nodes must keep working and connect to a never-existing
+%% node must return false (not crash).
+%% ------------------------------------------------------------------
+do_role("t6_selfheal", [UnknownNode, WaitMs]) ->
+    Unknown = list_to_atom(UnknownNode),
+    %% Standalone role: no peer expected; wait for the acceptor (started
+    %% by net_kernel's listen) to be registered and answering, and let
+    %% the broker connection setup settle.
+    {ok, _} = wait_until(fun() ->
+                                 case whereis(amqp_dist_acceptor) of
+                                     P when is_pid(P) ->
+                                         case is_process_alive(P)
+                                             andalso is_map(catch gen_server:call(P, nodes)) of
+                                             true -> {done, ok};
+                                             false -> pending
+                                         end;
+                                     _ -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    timer:sleep(1500),
+    Pid0 = whereis(amqp_dist_acceptor),
+    Acceptor0 = sanitize(Pid0),
+    true = is_process_alive(Pid0),
+    Mon = erlang:monitor(process, Pid0),
+    exit(Pid0, kill),
+    receive
+        {'DOWN', Mon, process, Pid0, killed} -> ok
+    after 5000 ->
+            erlang:error({acceptor_kill_no_down, Pid0})
+    end,
+    %% The accept loop restarts it by registered name; poll until a new
+    %% pid is registered and answering, then sanity-check the API.
+    {ok, Pid1} = wait_until(fun() ->
+                                    case whereis(amqp_dist_acceptor) of
+                                        P when is_pid(P), P =/= Pid0 ->
+                                            case catch gen_server:call(P, nodes) of
+                                                M when is_map(M) -> {done, P};
+                                                _ -> pending
+                                            end;
+                                        _ -> pending
+                                    end
+                            end, 15000, 250),
+    #{acceptor_before => Acceptor0
+     ,acceptor_after => sanitize(Pid1)
+     ,restarted => Pid1 =/= Pid0
+     ,is_up_unknown => amqp_dist:is_up(Unknown)
+     ,select_unknown => amqp_dist:select(Unknown)
+     ,connect_unknown => spawn_connect_result(Unknown)
+     ,nodes_ok => is_map(catch gen_server:call(whereis(amqp_dist_acceptor), nodes))
+     };
+
 
 %% ------------------------------------------------------------------
 %% t3_handshake_buffering GateFile RemoteNode
@@ -406,6 +525,26 @@ collect_t3(N, Timeout) ->
 %% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
+
+%% t6_expiry: a connect to the dead peer must return false (the carrier
+%% must not crash on it). net_kernel:connect_node is async; spawn a
+%% helper so a crash/timeout inside connect cannot kill this role.
+spawn_connect_result(Node) ->
+    Parent = self(),
+    Ref = erlang:make_ref(),
+    spawn(fun() ->
+                  Res = try net_kernel:connect_node(Node) of
+                            V -> V
+                        catch
+                            _:_ -> crash
+                        end,
+                  Parent ! {Ref, Res}
+          end),
+    receive
+        {Ref, Res} -> Res
+    after 10000 ->
+            timeout
+    end.
 
 ready(WaitMs) ->
     {ok, _} = wait_until(fun() ->

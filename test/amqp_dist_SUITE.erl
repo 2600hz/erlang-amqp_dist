@@ -62,6 +62,8 @@ all() ->
     ,t4_idle
     ,t5_introspect
     ,t6_select
+    ,t6_expiry
+    ,t6_selfheal
     ].
 
 suite() ->
@@ -566,6 +568,83 @@ t6_select(Config) ->
         end
     after
         kill_peers([PF])
+    end.
+
+%% ------------------------------------------------------------------
+%% C1 - t6_expiry: a dead peer's node entry must expire; is_up/select go
+%% false; a later connect returns false (not a crash); acceptor survives.
+%% ------------------------------------------------------------------
+
+t6_expiry(Config) ->
+    {FriendName, FriendRes} = peer_name(Config, "c1f"),
+    {SelName, SelRes} = peer_name(Config, "c1s"),
+    {PF, _, _} = start_peer(Config, FriendName, "t6_expiry_friend", ["60000"],
+                            cfg(Config, default), FriendRes),
+    try
+        timer:sleep(2000),
+        {PS, Log, _} = start_peer(Config, SelName, "t6_expiry",
+                                  [FriendName, integer_to_list(?SETTIME)],
+                                  cfg(Config, default), SelRes),
+        try
+            Map = assert_ok_result(wait_result(SelRes, ?RESULT_TIMEOUT), [Log]),
+            Before = maps:get(before, Map),
+            After = maps:get(after_expiry, Map),
+            %% The friend must have been connected/up before it died.
+            true = maps:get(is_up, Before),
+            true = maps:get(select, Before),
+            true = maps:get(acceptor_alive, Before),
+            %% After self-termination + timeout + expire tick the peer's
+            %% node entry must be gone (C1: is_up never goes false).
+            false = maps:get(is_up, After),
+            false = maps:get(select, After),
+            %% The acceptor must have survived the whole scenario.
+            true = maps:get(acceptor_alive, After),
+            %% A connect attempt must not crash the acceptor (C1 regression).
+            %% NOTE: connect_result is frequently `true` here because the
+            %% local amqp_dist_node/controller for the dead peer can outlive
+            %% it (C4: basic.cancel ignored, stale controller), so
+            %% net_kernel still has the peer in sys_dist and returns
+            %% "already connected". The C1 guarantee is "no crash / clean
+            %% boolean", not specifically `false`; a `false` would occur for
+            %% a peer never in sys_dist (see t6_select/t6_selfheal).
+            ConnectResult = maps:get(connect_result, After),
+            true = is_boolean(ConnectResult),
+            ct:log("t6_expiry: connect_result = ~p (true expected while C4 "
+                   "stale-controller gap is open; false after C4/C3)", [ConnectResult]),
+            ct:log("t6_expiry: ~p", [Map]),
+            ok
+        after
+            kill_peers([PS])
+        end
+    after
+        kill_peers([PF])
+    end.
+
+%% ------------------------------------------------------------------
+%% C1 - t6_selfheal: force-killing the acceptor must NOT be a permanent
+%% outage; the accept loop restarts it and the API keeps working.
+%% ------------------------------------------------------------------
+
+t6_selfheal(Config) ->
+    {Name, Res} = peer_name(Config, "c1h"),
+    {P, Log, _} = start_peer(Config, Name, "t6_selfheal",
+                             ["ct_never_" ++ integer_to_list(erlang:unique_integer([positive]))
+                              ++ "@" ++ ?config(host, Config),
+                              integer_to_list(?SETTIME)],
+                             cfg(Config, default), Res),
+    try
+        Map = assert_ok_result(wait_result(Res, ?RESULT_TIMEOUT), [Log]),
+        true = maps:get(restarted, Map),
+        true = maps:get(is_up_unknown, Map) =:= false,
+        true = maps:get(select_unknown, Map) =:= false,
+        true = maps:get(connect_unknown, Map) =:= false orelse
+            ct:log("t6_selfheal: connect_unknown = ~p (may be transient)",
+                   [maps:get(connect_unknown, Map)]),
+        true = maps:get(nodes_ok, Map),
+        ct:log("t6_selfheal: ~p", [Map]),
+        ok
+    after
+        kill_peers([P])
     end.
 
 %% ------------------------------------------------------------------

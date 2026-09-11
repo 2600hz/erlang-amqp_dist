@@ -143,6 +143,59 @@ select_equals_is_up_test() ->
     ?assert(lists:all(fun(IsEq) -> IsEq end, Known)).
 
 %% ------------------------------------------------------------------
+%% C1 - best_node/1, node_reachable/1, expire/1 (acceptor crash-proofing)
+%% ------------------------------------------------------------------
+%%
+%% Guard: the C1 crash fix. best_node/1 must never raise badarg on an
+%% empty `uris` map (it used to `hd([])` inside handle_call({connection,
+%% Node}), killing the un-supervised acceptor); node_reachable/1 keeps
+%% is_up/select consistent with expiry; expire/1 drops nodes whose uris
+%% are all gone or stale.
+
+best_node_empty_uris_test() ->
+    %% A node entry with no uris (transient before the next expire tick)
+    %% must yield a clean {error, not_available}, never a badarg.
+    ?assertEqual({error, not_available},
+                 amqp_dist_acceptor:best_node(#{})),
+    ?assertEqual({error, not_available},
+                 amqp_dist_acceptor:best_node(#{uris => #{}})),
+    ok.
+
+best_node_picks_lowest_latency_test() ->
+    Map = #{uris => #{<<"amqp://u1">> => #{latency => 100, queue => <<"q1">>}
+                     ,<<"amqp://u2">> => #{latency => 5, queue => <<"q2">>}
+                     ,<<"amqp://u3">> => #{latency => 50, queue => <<"q3">>}
+                     }
+           },
+    {<<"amqp://u2">>, #{queue := <<"q2">>}} = amqp_dist_acceptor:best_node(Map),
+    ok.
+
+node_reachable_test() ->
+    false = amqp_dist_acceptor:node_reachable(#{uris => #{}}),
+    false = amqp_dist_acceptor:node_reachable(#{node_started_at => 0}),
+    true = amqp_dist_acceptor:node_reachable(
+             #{uris => #{<<"u">> => #{time => 1}}, node_started_at => 0}),
+    ok.
+
+expire_drops_empty_and_stale_test() ->
+    application:set_env(amqp_dist, heartbeat_timeout_ms, 60000),
+    Now = erlang:system_time(millisecond),
+    Alive1 = #{'node_a@localhost' =>
+                   #{uris => #{<<"amqp://u1">> => #{time => Now}}
+                    ,node_started_at => 0}},
+    Empty = #{'node_b@localhost' =>
+                  #{uris => #{}, node_started_at => 0}},
+    Stale = #{'node_c@localhost' =>
+                  #{uris => #{<<"amqp://u1">> => #{time => Now - 120000}}
+                   ,node_started_at => 0}},
+    Result = amqp_dist_acceptor:expire(
+               maps:merge(maps:merge(Alive1, Empty), Stale)),
+    true = maps:is_key('node_a@localhost', Result),
+    false = maps:is_key('node_b@localhost', Result),
+    false = maps:is_key('node_c@localhost', Result),
+    ok.
+
+%% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
 

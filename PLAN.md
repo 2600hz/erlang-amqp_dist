@@ -10,6 +10,16 @@ OTP 26.2.5 / 27.3.4.15 / 28.5.0.4. See "Phase 0 status" below for per-test marks
 harness findings; the remaining open items in the doc are the **C/M/m fixes** (next:
 C1 — acceptor `best_node`/`expire`).
 
+**Phase 1 — C1 is complete and green on OTP 26/27/28** (acceptor `best_node`
+crash-proofing + acceptor self-healing + `is_up` liveness consistency; EUnit 24/24,
+CT 12/12 incl. new `t6_expiry`/`t6_selfheal`). See the C1 section and "Phase 1 status"
+below for the fix approach, the OTP-expert grounding, and the test plan. One stale
+claim in the original C1 write-up was corrected while working it (see C1: `expire_node`
+already drops empty-`uris` nodes on this code; the crash is defense-in-depth, the
+permanent outage is the un-supervised acceptor). Next C/M/m fix after C1: **C3** (acceptor
+`maybe_connect` sign/unit bug — the reconnect path) or **C2** (decode before auth). C1
+left `connect_result`-to-dead-peer == `true` open (stale controller is C4).
+
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
 investigated/validated* when addressing it. It deliberately does **not** prescribe fixes.
@@ -45,41 +55,111 @@ Legend:
 
 ---
 
-## C1 — `best_node/1` crashes the acceptor on an expired node; `is_up` never goes false
+## C1 — `best_node/1` can crash the acceptor; the un-supervised acceptor is a permanent outage
 
 Where to look:
 
 - `src/amqp_dist_acceptor.erl`
-  - `best_node/1` (~line 357): `hd(lists:sort(... maps:get(uris, Map, #{})))`
-  - `handle_call({connection, Node}, ...)` (~line 117): calls `best_node` with no try/catch
-  - `expire_node/2` (~line 321), `expire_connection/3` (~line 328): note `expire_node`
-    keeps the `Node` key with an *empty* `uris` map when all connections expire
-  - `is_up` path (~line 106): only checks map key presence
+  - `best_node/1` (~line 357): `hd(lists:sort(... maps:get(uris, Map, #{})))` — `hd([])` → `badarg`
+  - `handle_call({connection, Node}, ...)` (~line 115): calls `best_node` with no try/catch; a crash here kills the acceptor
+  - `handle_call({is_up, Node}, ...)` (~line 109): only checks node-map key presence, not whether any `uris` entry is live
+  - `expire_node/2` (~line 321): **already drops a node completely when all its connections have expired** (this code differs from the original write-up, which claimed it kept the key with an empty `uris` map — corrected 2026-09 while working the fix)
+  - `start/2` (~line 46): `gen_server:start` (not `start_link`), no supervisor → nothing restarts it
+  - `terminate/2` (~line 252): only logs — no broker-connection cleanup on shutdown (feeds m5)
 
 Why it matters:
 
-- The `expire` timer (`handle_info(expire, ...)`, ~line 197) empties a node's `uris` but
-  never removes the node itself. `is_up/1` therefore returns `true` forever for a dead
-  node, and `amqp_dist:select/1` (which delegates to `is_up`) keeps claiming reachability.
-- The next connect to that dead node reaches `handle_call({connection, Node})` →
-  `best_node/1` → `hd([])` → `badarg` crash. The acceptor is a single un-supervised
-  gen_server hosting **all** broker connections, consumers, heartbeat timers, and the
-  node map. Nothing restarts it. Distribution is permanently down until VM restart.
-- Catches in `call_ctrlr`/`is_up` do not protect the acceptor itself; the crash is in
-  `handle_call`.
+- The acceptor is a single un-supervised gen_server hosting **all** broker connections,
+  consumers, heartbeat timers, and the node map. A crash in any `handle_call`/`handle_info`
+  (e.g. `best_node/1` on an empty `uris` map, or an unexpected message shape) kills it and
+  **nothing restarts it**: net_kernel never re-runs `Mod:listen/1` (listen is called exactly
+  once per protocol in `start_protos_listen`), and the accept loop only waits for
+  `{connection,...}` messages — it does not restart the acceptor. New connections, discovery
+  heartbeats, and `select/is_up` are permanently gone until VM restart (existing
+  `amqp_dist_node` data paths survive; they are independent per-connection processes).
+- On OTP 26 `select/1` runs **inline in the net_kernel process** (OTP-expert, grounded in
+  26.2.5 `net_kernel.erl:1856`), so `is_up` must stay a single bounded, non-blocking
+  `gen_server:call`; on 27/28 it runs in a separate `setup_check` process with a
+  `connecttime` (`net_setuptime`) timer. Either way `select → false` for a dead/nonexistent
+  node is the correct "can't connect" answer, and `net_kernel:connect_node/1` reports
+  failure asynchronously via `pending_nodedown` (`false`) — the carrier expresses failure by
+  `select == false` and/or the setup process exiting via `?shutdown`, not by an acceptor
+  crash.
 
 Caveats / things to validate:
 
-- What should `is_up`/`select` mean after a node's last connection expires? (There may be
-  valid reasons to keep a "known node" entry separate from a "reachable node" entry.)
-- Race: heartbeat arrival vs expiry vs concurrent connect — is `{connection, Node}`
-  reachable while `uris` is empty, and how should it respond (`{error, not_available}`)?
-- Consider whether `expire_node` should drop nodes entirely, and what the `nodes()`
-  / auto-connect logic then needs.
-- Think about restart semantics of the acceptor gen_server (currently started with
-  `gen_server:start`, no supervisor): is a supervised/restartable owner required?
-- Validation: unit test `best_node`/expire with an empty `uris`; integration test two
-  nodes where one stops heartbeating and a connect is attempted afterward.
+- `is_up`/`select` are **not** part of net_kernel's node-liveness mechanism (that is
+  exit-signal-driven: controller/owner exit, `net_tick_timeout`); they only gate outgoing
+  connects. So the fix must make them *consistent* (a node with no live `uris` is not up)
+  but need not tie them to anything fancier.
+- Restart semantics: the accept loop (`start_accept/2`) is the natural restarter — it holds
+  the `Kernel` link and is itself restarted by net_kernel's `accept_exit → Mod:accept`
+  (which re-runs on accept-loop death only if the accept loop exits). Design: the accept
+  loop monitors the acceptor, restarts it via a registered-name `ensure_started/2`, and
+  re-registers itself (`acceptor(self())`) with the fresh instance; broker connections then
+  restart through the acceptor's existing `'start' → start_connections()` path.
+- `-dist_listen false` / `Mod:address/0` is a separate gap (M5), noted by the OTP-expert:
+  `start_protos_no_listen` calls `Mod:address(Host)` falling back to `Mod:address()`; with
+  neither exported, boot fails with `undef`. Not part of the C1 fix.
+- `terminate/2` should stop broker connections (`stop_amqp` machinery) so a restart does
+  not leak the old broker connections (also partial m5).
+- Validation: unit-test `best_node`/expire with an empty `uris`; integration test two nodes
+  where one stops heartbeating and a connect is attempted afterward (must return `false`,
+  not crash), and a forced acceptor kill that self-heals.
+
+### C1 fix approach (Phase 1)
+
+1. **Crash-proof `best_node/1`** — return `{error, not_available}` for an empty `uris`
+   map instead of `hd([])` → `badarg`; `handle_call({connection, Node})` treats that like
+   the existing `undefined` node (replies `{error, not_available}`, which `do_setup/6`
+   already maps to `?shutdown(Node)` → clean `connect_node == false`).
+2. **`is_up/1` liveness consistency** — a node is up only if its `uris` map is non-empty
+   (`map_size > 0`), matching what `expire/1` guarantees; keeps the T6 fast-path behavior.
+3. **`connect/1` hardening** — wrap the acceptor `gen_server:call` in try/catch →
+   `{error, not_available}` so a dead acceptor fails cleanly instead of exiting the setup
+   process with `noproc`.
+4. **Acceptor self-healing** — `ensure_started/2` (registered name, tolerates
+   already-started); `create_acceptor/1` (from `listen/1`) and the accept loop use it; the
+   accept loop monitors the acceptor and on `'DOWN'` restarts it + re-registers itself, so
+   discovery/select/new-connects come back without a VM restart. `terminate/2` stops broker
+   connections on shutdown to avoid leaks on restart.
+5. **Tests** — EUnit: `best_node/1` with empty map/empty `uris` and latency ordering;
+   `expire/1` drops empty-`uris` and stale nodes, keeps fresh ones; `is_up` semantics via
+   the pure helper. CT: `t6_expiry` — peer discovery, kill the peer, assert
+   `is_up/select` go `false`, `net_kernel:connect_node(Peer)` returns `false` (no crash),
+   acceptor still alive; then force-kill the acceptor and assert a fresh one is registered
+   and functional.
+6. **Validation** — re-run T1–T7 (EUnit + CT) on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4; the
+   existing relaxed one-sided invariants stay; re-tighten when C3/C4 land.
+
+### Phase 1 status (C1)
+
+| Item | Status |
+|------|--------|
+| `best_node/1` empty-`uris` guard | ✅ done |
+| `is_up/1` live-`uris` check (`node_reachable/1`) | ✅ done |
+| `connect/1` try/catch | ✅ done |
+| `ensure_started/2` + accept-loop monitor/restart | ✅ done |
+| `terminate/2` broker cleanup (partial m5) | ✅ done |
+| EUnit: `best_node`/`expire`/`node_reachable` | ✅ done (24/24 green on 26/27/28) |
+| CT: `t6_expiry` (peer death → is_up false, no crash, acceptor alive) | ✅ done |
+| CT: `t6_selfheal` (force-kill acceptor → accept loop restarts it) | ✅ done |
+| Full matrix green (26/27/28, EUnit 24/24 + CT 12/12) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5/27.3.4.15/28.5.0.4 sources, `net_kernel.erl`):
+net_kernel never re-runs `listen/1`; the only listen-side restart hook is `accept_exit` →
+`Mod:accept(Listen)` (28:1758-1767); `Mod:select/1` runs inline in net_kernel on 26
+(26:1856) and in a separate `setup_check` process on 27/28 (28:2309); node liveness is
+exit-signal-driven (`conn_own_exit`/`dist_ctrlr_exit` and `net_tick_timeout`), not
+`select/is_up`; `connect_node/1` failure is reported asynchronously (`pending_nodedown` →
+`false`), expressed by `select == false` or the setup process exiting via `?shutdown`.
+
+Phase 1 finding (recorded in `t6_expiry`): after a peer's node entry expires, a
+`net_kernel:connect_node(Peer)` to that dead peer typically returns `true`, because the
+*local* `amqp_dist_node`/controller for the peer can outlive the peer (C4: `basic.cancel`
+ignored, stale controller in `sys_dist`) — net_kernel sees "already connected". The C1
+guarantee pinned by the test is "clean boolean, acceptor alive, is_up/select false"; the
+"connect returns false" half is deferred to C3/C4.
 
 ---
 
