@@ -529,12 +529,19 @@ Harness notes:
   ("corrupt atom table" while loading plugin code paths). No behaviour impact.
 - ✅ TEST-gated exports added to `src/` (no runtime impact on non-test builds):
   `amqp_dist:death_row/0,1`; `amqp_dist_node:encode/1, decode/1, send_pending/2`.
-- ⚠ Cross-OTP build hygiene (found while running step 1): `_build/` is **not portable
-  across OTP majors**. rebar3's compiler reads previously-built `.beam` files into the
-  atom table and crashes (`beam_lib:scan_beam` → 'corrupt atom table') when the OTP
-  version changes underneath it. Verified workaround: build from a clean checkout copy
-  (or a fresh `REBAR_BUILD_DIR`) per OTP version; a fully-isolated OTP 26.2.5 build ran
-  the same 20 tests green.
+- ⚠ Cross-OTP build hygiene (found while running step 1, root-caused 2026-09): `_build/`
+  is **not portable across OTP majors**. OTP ≥ 28 writes a new long-atom `AtU8`
+  encoding in every `.beam` (OTP-19285, `*** POTENTIAL INCOMPATIBILITY ***`); OTP 26/
+  27 `beam_lib`/loader can neither scan nor load such beams. rebar3 3.27.0 does **not**
+  support `REBAR_BUILD_DIR` (verified: escript contains no reference), so the earlier
+  "fresh REBAR_BUILD_DIR" suggestion is a no-op. **Current workflow: one rebar3 profile
+  per OTP major** (`otp26`/`otp27`/`otp28` in `rebar.config`, each with its own
+  `base_dir` `_build/<profile>`), run with `PATH` pointing at that OTP's `bin/`:
+  `PATH=…/26.2.5/bin:$PATH rebar3 as otp26 eunit|ct`. Verified: 20/20 EUnit green on
+  26.2.5, 27.3.4.15, 28.5.0.4 (covering OTP 26/27/28). Hex dep beams (amqp_client 4.2.1
+  et al.) ship the legacy encoding and load on all three. The OTP 26 `beam_lib` failure
+  on an OTP 28 beam reproduces exactly at `beam_lib:extract_atom/2` →
+  `binary_to_atom` `badarg` (the same call `rebar_compiler_erl:compile_info/1` makes).
 - 🔎 Finding (grounded while writing T3/T7, relevant to M3): every `dist_util` `f_recv`
   call site pattern-matches a **list** chunk (`recv_name` → `{ok,[$N|_]}`,
   `recv_challenge_new` → `{ok,[$N,...]}`/`{ok,[$n|_]}`,
@@ -546,8 +553,11 @@ Harness notes:
   `amqp://guest:guest@localhost:5672`. Mark broker-dependent suites so they can be
   skipped where no broker is present (e.g. `{require, rabbit, ...}` in CT, or a
   `broker_up/0` guard in EUnit).
-- Multi-OTP-version interop is feasible locally: kerl builds exist for OTP 26.2.5 and
-  28.5.0.4 (same cookie, different `-sname`s, same broker vhost).
+- Multi-OTP-version interop is feasible locally: erl builds exist for OTP 26.2.5
+  (`/home/james/local/lib/erlangs/26.2.5`), 27.3.4.15, and 28.5.0.4 (same cookie,
+  different `-sname`s, same broker vhost). Each OTP has its own rebar3 profile, so
+  cross-version peers are launched with the *other* OTP's absolute `bin/erl` and
+  `-pa` into that OTP's `_build/<profile>` ebin dirs.
 - 🔎 Harness findings (grounded while running the CT suite on OTP 28, 2026-09-10):
   - **One-sided connections are common in fresh auto-discovery pairs.** Repeatedly,
     only one of two peers ends up with the other in `erlang:nodes()`; the losing side
@@ -573,6 +583,14 @@ Harness notes:
     using `$PWD` paths works, but relative `_build/...` paths resolve to the wrong
     dir under `ct_run`'s `cwd` and the peers boot with "Protocol 'amqp': not
     supported". The SUITE builds absolute `-pa` dirs from `code:get_path()`.
+  - 🔎 Harness finding (2026-09, fixed in the T3-int commit): even with the
+    absolutized `-pa` from `code:get_path()`, the CT runner's `cwd` is `ct_run`'s
+    logs dir, so `code:get_path()` entries like `"_build/otp28/..."`
+    (relative) still resolved against the wrong dir and the peers hit
+    `amqp_uri:parse/1` undef (amqp_client not on path → no broker URI parsing).
+    The SUITE now absolutizes against `$PWD` (repo root) before building the peer
+    `-pa` list; without this, every peer fails to parse the AMQP URI and all CT
+    broker cases fail identically.
   - These findings belong to PLAN C1/C3/C4 and M3/M4-adjacent areas and should be
     re-validated when those fixes land; the suite is written so the strict
     two-way invariants can be re-enabled then.
@@ -583,7 +601,7 @@ Harness notes:
 |------|-----------|------------------|-------|
 | T1   | —          | ✅ CT (incl. both teardown orders) | `test/amqp_dist_SUITE.erl` |
 | T2   | —          | ✅ CT (3 gated simultaneous runs) | `test/amqp_dist_SUITE.erl` |
-| T3   | ✅ `send_pending/2` FIFO + empty-queue | (covered by T1/T2 data plane; direct handshake-phase buffering still pending) | `test/amqp_dist_eunit_tests.erl` |
+| T3   | ✅ `send_pending/2` FIFO + empty-queue | ✅ CT `t3_handshake_buffering` (real-broker handshake-phase buffering + send_pending flush) | `test/amqp_dist_eunit_tests.erl`, `test/amqp_dist_SUITE.erl` |
 | T4   | ✅ `death_row/0,1` → `connection_closed` | ✅ CT burst (20×1 KiB + 1 MiB round-trips) + idle (`net_ticktime 3`) | `test/amqp_dist_SUITE.erl` |
 | T5   | —          | ✅ CT (controller/tick/input spawn opts) | `test/amqp_dist_SUITE.erl` |
 | T6   | ✅ no-acceptor / unknown-node fast path | ✅ CT (`is_up`/`select` for peer + unknown nodes) | `test/amqp_dist_eunit_tests.erl` |
@@ -596,7 +614,8 @@ Harness notes:
   - [x] T7, T3-unit, T4-unit, T6-unit  (**done**, commit `1201cce`)
   - [x] T1, T2, T5, T4-int, T6-int (**done**, CT suite `test/amqp_dist_SUITE.erl`,
         green on OTP 28; still to verify on OTP 26.2.5, see harness findings below)
-  - [ ] T3-int (direct handshake-phase buffering flush; data plane covered by T1/T2)
+  - [x] T3-int (✅ `t3_handshake_buffering`, real-broker handshake-phase buffering
+        + send_pending flush; data plane covered by T1/T2)
   - [ ] T1 cross-version (OTP 26 ↔ OTP 28) — needs per-OTP beam builds
 - [ ] Each C/M/m fix branch starts from this green baseline and must keep T1–T7 green
       (extending them where the fix changes observable behavior, e.g. C1 → T6 expiry

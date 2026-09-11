@@ -16,6 +16,7 @@
 %%   t1_initiator     PeerNode GateFile OkFile StopFile WaitMs
 %%   t1_acceptor      PeerNode GateFile OkFile StopFile WaitMs
 %%   t2_simultaneous  PeerNode GateFile WaitForPeerMs
+%%   t3_handshake_buffering GateFile RemoteNode -> T3 handshake buffering
 %%   t4_burst         PeerNode Count SmallSize BigSize
 %%   t4_idle          WaitMs                 -> wait for >= 1 node, then idle
 %%   t5_introspect    WaitMs                 -> controller/tick/input spawn opts
@@ -24,6 +25,7 @@
 -export([run/0, spawn_echo/0, whoami/0, ready/1, ensure_connected/1]).
 
 -include_lib("kernel/include/net_address.hrl").
+-include_lib("amqp_client/include/amqp_client.hrl").
 
 -define(unknown_node, 'nonexistent_dist_peer@localhost').
 -define(other_node, 'definitely_not_a_real_node@localhost').
@@ -90,6 +92,60 @@ do_role("t6_select", [PeerAtom, WaitMs]) ->
      ,select_other => amqp_dist:select(?other_node)
      };
 
+
+%% ------------------------------------------------------------------
+%% t3_handshake_buffering GateFile RemoteNode
+%%
+%% T3 integration: verify that handshake-phase AMQP deliveries are
+%% buffered (not lost) and flushed in FIFO order by send_pending/2 when
+%% the input handler registers itself as the receiver. Runs entirely
+%% inside this one peer VM (no dist handshake needed):
+%%   1. start a raw AMQP connection;
+%%   2. start an amqp_dist_node in accept mode on it -- the node opens a
+%%      channel, declares its exclusive queue, consumes from it
+%%      (no_ack, no_local) and moves to the `handshake` phase with NO
+%%      receiver set;
+%%   3. publish N encoded frames to the node's queue from a *different*
+%%      connection, with reply_to = the node's remote_queue (required by
+%%      the node's handshake-phase deliver clause);
+%%   4. the node decodes them and buffers them in `data` (Receiver unset);
+%%   5. call amqp_dist_node:receiver(NodePid, self()) -> send_pending
+%%      flushes the buffered data to us in FIFO order;
+%%   6. assert all N values arrive, in order, none lost.
+%% ------------------------------------------------------------------
+do_role("t3_handshake_buffering", [GateFile, RemoteNode]) ->
+    ok = wait_for_file(GateFile, 30000, 100),
+    NodeArg = list_to_atom(RemoteNode),
+    RemoteQueue = <<"t3_remote_queue">>,
+    {ok, Conn} = amqp_connection:start(
+                   #amqp_params_network{username = <<"guest">>,
+                                        password = <<"guest">>,
+                                        host = "localhost"}),
+    {ok, NodePid} = amqp_dist_node:start(Conn, t3, NodeArg, RemoteQueue, accept),
+    Queue = list_to_binary(["amqp_dist_node-t3-", atom_to_list(node()),
+                            "-accept-", atom_to_list(NodeArg), "-",
+                            pid_to_list(NodePid)]),
+    timer:sleep(300),
+    {ok, PConn} = amqp_connection:start(
+                    #amqp_params_network{username = <<"guest">>,
+                                         password = <<"guest">>,
+                                         host = "localhost"}),
+    {ok, PCh} = amqp_connection:open_channel(PConn, {amqp_direct_consumer, [self()]}),
+    Values = [list_to_binary(integer_to_list(N)) || N <- lists:seq(1, 16)],
+    [ok = amqp_channel:call(PCh, #'basic.publish'{exchange = <<>>, routing_key = Queue},
+                            #amqp_msg{props = #'P_basic'{reply_to = RemoteQueue},
+                                      payload = amqp_dist_node:encode(V)})
+     || V <- Values],
+    timer:sleep(300),
+    ok = amqp_dist_node:receiver(NodePid, self()),
+    Received = collect_t3(16, 5000),
+    catch gen_server:call(NodePid, stop),
+    catch amqp_connection:close(PConn),
+    catch amqp_connection:close(Conn),
+    #{published => length(Values)
+     ,flushed => length(Received)
+     ,values => Received
+     };
 %% ------------------------------------------------------------------
 %% ping_peer PeerNode WaitMs
 %%
@@ -328,6 +384,21 @@ do_role("t5_introspect", [WaitMs]) ->
       ,fullsweep_after => process_fullsweep(P)
       ,status => process_status(P)
       } || P <- Procs].
+collect_t3(0, _Timeout) ->
+    receive
+        Unexpected ->
+            erlang:error({unexpected_t3_message, Unexpected})
+    after 100 ->
+            []
+    end;
+collect_t3(N, Timeout) ->
+    receive
+        {data, _NodePid, Value} ->
+            [Value | collect_t3(N - 1, Timeout)]
+    after Timeout ->
+            erlang:error({t3_missing_messages, N})
+    end.
+
 
 %% ------------------------------------------------------------------
 %% Helpers

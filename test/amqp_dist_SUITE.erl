@@ -13,6 +13,7 @@
 %%   t1_teardown_initiator_first T1: stop the explicit initiator first
 %%   t1_teardown_acceptor_first  T1: stop the acceptor first
 %%   t2_simultaneous             T2: gated simultaneous connect_node (xN)
+%%   t3_handshake_buffering      T3: handshake-phase buffering + send_pending flush
 %%   t4_burst                    T4: small + 1 MiB round-trips
 %%   t4_idle                     T4: idle > net_ticktime, ticks keep it up
 %%   t5_introspect               T5: controller/tick/input spawn opts
@@ -22,6 +23,7 @@
 -compile(nowarn_export_all).
 
 -include_lib("common_test/include/ct.hrl").
+-include_lib("amqp_client/include/amqp_client.hrl").
 
 -define(SETTIME, 30000).
 -define(RESULT_TIMEOUT, 60000).
@@ -39,6 +41,7 @@ all() ->
     ,t1_teardown_initiator_first
     ,t1_teardown_acceptor_first
     ,t2_simultaneous
+    ,t3_handshake_buffering
     ,t4_burst
     ,t4_idle
     ,t5_introspect
@@ -315,6 +318,33 @@ t2_one_run(Config, Dir, N) ->
     end.
 
 %% ------------------------------------------------------------------
+%% T3 - handshake-phase buffering + send_pending flush (broker-gated)
+%% ------------------------------------------------------------------
+
+t3_handshake_buffering(Config) ->
+    Dir = ?config(case_dir, Config),
+    Host = ?config(host, Config),
+    {Name, Res} = peer_name(Config, "t3"),
+    RemoteNode = "t3_remote@" ++ Host,
+    Gate = filename:join(Dir, "t3_gate"),
+    {P, Log, _} = start_peer(Config, Name, "t3_handshake_buffering",
+                             [Gate, RemoteNode],
+                             cfg(Config, gate), Res),
+    try
+        ok = file:write_file(Gate, "go"),
+        Map = assert_ok_result(wait_result(Res, ?RESULT_TIMEOUT), [Log]),
+        16 = maps:get(published, Map),
+        16 = maps:get(flushed, Map),
+        Expected = [list_to_binary(integer_to_list(N)) || N <- lists:seq(1, 16)],
+        Expected =:= maps:get(values, Map) orelse
+            ct:fail("flush order mismatch: ~p", [maps:get(values, Map)]),
+        ct:log("t3_handshake_buffering: ~p", [Map]),
+        ok
+    after
+        kill_peers([P])
+    end.
+
+%% ------------------------------------------------------------------
 %% T4 - burst: small + 1 MiB messages, both directions via echo
 %% ------------------------------------------------------------------
 
@@ -510,6 +540,7 @@ start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile) ->
                | [to_string(A) || A <- RoleArgs]
                ]
            ],
+    ct:log("peer cmd: ~p", [Args]),
     ShArgs = lists:flatten([shq(A) ++ " " || A <- Args]),
     Cmd = "exec " ++ ShArgs ++ "> " ++ shq(LogFile) ++ " 2>&1 & echo $!",
     OsPid = string:trim(os:cmd(Cmd)),
@@ -530,9 +561,22 @@ kill_all_peers() ->
     ok.
 
 peer_pa_args() ->
-    Dirs = lists:usort([Dir || Dir <- code:get_path(), is_beam_dir(Dir)]) ++
-        [harness_dir()],
+    %% code:get_path() entries may be relative (e.g. "_build/otp28/...")
+    %% when the CT runner's cwd is not the repo root; the peer VMs are
+    %% launched from the repo root, so absolutize before passing -pa.
+    Dirs0 = [Dir || Dir <- code:get_path(), is_beam_dir(Dir)],
+    Dirs = lists:usort([repo_abs(Dir) || Dir <- Dirs0]) ++ [harness_dir()],
     lists:append([["-pa", Dir] || Dir <- lists:usort(Dirs)]).
+
+repo_abs(Dir) ->
+    Root = case os:getenv("PWD") of
+               false -> ".";
+               Pwd -> Pwd
+           end,
+    case filename:pathtype(Dir) of
+        absolute -> Dir;
+        _ -> filename:join(Root, Dir)
+    end.
 
 is_beam_dir(Dir) ->
     try
