@@ -595,7 +595,7 @@ Harness notes:
     re-validated when those fixes land; the suite is written so the strict
     two-way invariants can be re-enabled then.
 
-### Phase 0 status (as of commit `1201cce`, 2026-09-10)
+### Phase 0 status (as of commit `737714d`, 2026-09-11)
 
 | Test | Unit part | Integration part | Where |
 |------|-----------|------------------|-------|
@@ -613,7 +613,7 @@ Harness notes:
       cross-version at minimum), with and without a broker where applicable.
   - [x] T7, T3-unit, T4-unit, T6-unit  (**done**, commit `1201cce`)
   - [x] T1, T2, T5, T4-int, T6-int (**done**, CT suite `test/amqp_dist_SUITE.erl`,
-        green on OTP 28; still to verify on OTP 26.2.5, see harness findings below)
+        green on OTP 26.2.5, 27.3.4.15, 28.5.0.4)
   - [x] T3-int (✅ `t3_handshake_buffering`, real-broker handshake-phase buffering
         + send_pending flush; data plane covered by T1/T2)
   - [ ] T1 cross-version (OTP 26 ↔ OTP 28) — needs per-OTP beam builds
@@ -667,7 +667,7 @@ Guards: the handshake process model, `mark_pending` / `ok_simultaneous`, and
 ### T3. Pending-data flush
 
 Status: unit part ✅ (`send_pending_*` in `test/amqp_dist_eunit_tests.erl`);
-integration part pending (step 2).
+integration part ✅ (`t3_handshake_buffering` in `test/amqp_dist_SUITE.erl`).
 
 Tests `send_pending/2`, the AMQP analog of `flush_controller`/`controlling_process`.
 
