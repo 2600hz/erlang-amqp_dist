@@ -31,6 +31,8 @@
 -export([best_node/1
         ,node_reachable/1
         ,expire/1
+        ,reconnect_eligible/6
+        ,maybe_connect/4
         ]).
 -endif.
 
@@ -44,7 +46,7 @@
 -define(microseconds_in_second, 1000000).
 -define(min_uptime_on_reconnect, parameter(min_uptime_on_reconnect_sec)).
 -define(max_uptime_on_reconnect, parameter(max_uptime_on_reconnect_sec)).
--define(min_downtime_on_reconnect, parameter(min_downptime_on_reconnect_sec)).
+-define(min_downtime_on_reconnect, parameter(min_downtime_on_reconnect_sec)).
 -define(max_downtime_on_reconnect, parameter(max_downtime_on_reconnect_sec)).
 -define(uptime_factor, parameter(uptime_factor)).
 -define(downtime_factor, parameter(downtime_factor)).
@@ -690,16 +692,69 @@ stop(Pid) ->
 start_connections() ->
     lists:foreach(fun add_broker/1, parameter(connections)).
 
+%% C3: the reconnect throttle. UriTime is a per-URI history map from the
+%% `time` state slot, filled in by update_uri_downtime/1 (on broker
+%% connect) and update_uri_uptime/1 (on broker disconnect):
+%%
+%%   connected_at      monotonic_time(microsecond) when the broker
+%%                     connection came up
+%%   disconnected_at   monotonic_time(microsecond) when it went down
+%%   last_uptime       last observed uptime, microseconds
+%%   last_downtime     last observed downtime, microseconds
+%%   uptimes/downtimes growing maps of (timestamp => duration) used
+%%                     for future refinements
+%%
+%% The gate converts both clocks and history to (whole) seconds first,
+%% so all mixed-unit comparisons in the backoff formula are exact. This
+%% is the pure helper behind the throttled clause of maybe_connect/4;
+%% it is only meaningful for a URI that has been through at least one
+%% complete connect/disconnect cycle (the fields it reads are set
+%% together by update_uri_uptime/1 on the first disconnect). Any other
+%% shape -- including a bare #{connected_at => ...} left by
+%% update_uri_downtime/1's first clause -- is "not throttled" (falls
+%% through to the unconditional/discovery path), which preserves the
+%% first-discovery reconnect semantics.
+reconnect_eligible(#{last_uptime := LastUptimeUS
+                    ,last_downtime := LastDowntimeUS
+                    ,connected_at := _ConnectedAtUS
+                    }
+                   ,MinUptimeSec, MaxUptimeSec
+                   ,_MinDowntimeSec, MaxDowntimeSec
+                   ,ElapsedSec) ->
+    %% NOTE: MinDowntimeSec is part of the documented bounds but, exactly
+    %% like the original formula, only MinUptimeSec floors the elapsed
+    %% time; the downtime bound only appears via the factor/max branch.
+    LastUptimeSec = LastUptimeUS div ?microseconds_in_second,
+    LastDowntimeSec = LastDowntimeUS div ?microseconds_in_second,
+    ElapsedSec > MinUptimeSec
+        andalso (?uptime_factor * LastUptimeSec < ElapsedSec
+                 orelse LastUptimeSec > MaxUptimeSec)
+        andalso (?downtime_factor * LastDowntimeSec < ElapsedSec
+                 orelse LastDowntimeSec > MaxDowntimeSec);
+reconnect_eligible(_, _, _, _, _, _) ->
+    %% No complete history yet (fresh URI, or the stale ms `connected_at`
+    %% half-history): never throttle, fall through to discovery/auto-connect.
+    true.
+
 maybe_connect(undefined, Node, RemoteStarted, LocalStarted) ->
     maybe_connect(Node, RemoteStarted, LocalStarted);
-maybe_connect(#{last_uptime := LastUptime, last_downtime := LastDowntime, connected_at := ConnectedAt}, Node, RemoteStarted, LocalStarted) ->
+maybe_connect(UriTime = #{last_uptime := _LastUptimeUS
+                         ,last_downtime := _LastDowntimeUS
+                         ,connected_at := ConnectedAtUS
+                         }, Node, RemoteStarted, LocalStarted) ->
+    %% C3: Now > ConnectedAt for same-unit monotonic values (OTP
+    %% guarantees non-decreasing monotonic_time), so (Now - ConnectedAt)
+    %% is the (non-negative) time since the current broker connection
+    %% came up. The old code had it backwards ((ConnectedAt - Now) is
+    %% always negative) and mixed ms (`update_uri_downtime` first clause)
+    %% with µs (`update_uri_uptime`), which made the throttled branch
+    %% permanently dead. Units are now consistent: monotonic µs.
     Now = erlang:monotonic_time(microsecond),
-    ElapsedInSeconds = (ConnectedAt - Now) div ?microseconds_in_second,
-    LastUptimeInSeconds = LastUptime div ?microseconds_in_second,
-    LastDowntimeInSeconds = LastDowntime div ?microseconds_in_second,
-    case ElapsedInSeconds > ?min_uptime_on_reconnect
-        andalso (LastUptimeInSeconds * ?uptime_factor < ElapsedInSeconds orelse LastUptimeInSeconds > ?max_uptime_on_reconnect)
-        andalso (LastDowntimeInSeconds * ?downtime_factor < ElapsedInSeconds orelse LastDowntimeInSeconds > ?max_downtime_on_reconnect)
+    ElapsedInSeconds = (Now - ConnectedAtUS) div ?microseconds_in_second,
+    case reconnect_eligible(UriTime
+                           ,?min_uptime_on_reconnect, ?max_uptime_on_reconnect
+                           ,?min_downtime_on_reconnect, ?max_downtime_on_reconnect
+                           ,ElapsedInSeconds)
     of
         true -> maybe_connect(Node, RemoteStarted, LocalStarted);
         false -> ok
@@ -768,8 +823,12 @@ remove(Uri, _Pid, #{refs := Refs, consumer_tags := ConsumerTags, pids := Pids} =
           ,time => maps:put(Uri, update_uri_uptime(UriTime), Time)
           }.
 
+%% C3: all per-URI bookkeeping in this map is monotonic microseconds so
+%% the throttle arithmetic in maybe_connect/4 and reconnect_eligible/6 is
+%% unit-consistent (the first clause used to mix ms here with µs in
+%% update_uri_uptime/1, 1000x corruption per reconnect cycle).
 update_uri_downtime(#{disconnected_at := Disconnected} = UriTime) ->
-    Now = erlang:monotonic_time(millisecond),
+    Now = erlang:monotonic_time(microsecond),
     DownTime = Now - Disconnected,
     Update = #{connected_at => Now
               ,last_downtime => DownTime

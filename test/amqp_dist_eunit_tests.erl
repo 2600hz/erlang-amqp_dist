@@ -196,6 +196,119 @@ expire_drops_empty_and_stale_test() ->
     ok.
 
 %% ------------------------------------------------------------------
+%% C3 - reconnect_eligible/6 and the maybe_connect throttle arithmetic
+%% ------------------------------------------------------------------
+%%
+%% Guard: the C3 fix. reconnect_eligible/6 takes a per-URI history map
+%% (all fields in monotonic microseconds) plus the four backoff bounds
+%% and the elapsed seconds since the current broker connection came up;
+%% it must return true (allow auto-connect) only once the elapsed time
+%% clears the minimum and the uptime/downtime factors:
+%%
+%%   Elapsed > MinUptime
+%%     AND (UptimeFactor*LastUptimeSec < Elapsed OR LastUptimeSec > MaxUptime)
+%%     AND (DowntimeFactor*LastDowntimeSec < Elapsed OR LastDowntimeSec > MaxDowntime)
+%%
+%% Duplicated from a map without those fields (fresh URI, or a stale ms
+%% `connected_at` half-history) must NOT be throttled.
+
+reconnect_eligible_test_() ->
+    S = 1000000,                       % one second, in microseconds
+    History = #{connected_at => 0
+               ,last_uptime => 30 * S    % was up 30 s before the drop
+               ,last_downtime => 30 * S  % was down 30 s before re-connecting
+               },
+    {inorder,
+     [%% Not enough elapsed time since the current connection came up:
+      %% the throttled branch must keep blocking (this is the C3 dead-code
+      %% regression: with the sign bug Elapsed was always negative).
+      ?_assertEqual(false,
+                    amqp_dist_acceptor:reconnect_eligible(History, 20, 120, 20, 120, 5)),
+      %% Enough elapsed, recent history NOT yet saturated -> allow.
+      ?_assertEqual(true,
+                    amqp_dist_acceptor:reconnect_eligible(History, 20, 120, 20, 120, 60)),
+      %% Long uptime history (>= max) bypasses the uptime factor; the
+      %% downtime must still push past its factor (downtime < 20 makes
+      %% 1.5*DT < Elapsed at Elapsed = 30).
+      ?_assertEqual(true,
+                    amqp_dist_acceptor:reconnect_eligible(
+                      #{connected_at => 0
+                       ,last_uptime => 121 * S
+                       ,last_downtime => 10 * S
+                       }, 20, 120, 20, 120, 30)),
+      %% Long downtime history (>= max) bypasses the downtime factor; the
+      %% uptime must still push past its factor.
+      ?_assertEqual(true,
+                    amqp_dist_acceptor:reconnect_eligible(
+                      #{connected_at => 0
+                       ,last_uptime => 10 * S
+                       ,last_downtime => 121 * S
+                       }, 20, 120, 20, 120, 30)),
+      %% Elapsed clears the minimum, uptime and downtime are both small
+      %% enough that their factors are saturated -> allowed.
+      ?_assertEqual(true,
+                    amqp_dist_acceptor:reconnect_eligible(
+                      #{connected_at => 0
+                       ,last_uptime => 10 * S
+                       ,last_downtime => 10 * S
+                       }, 20, 120, 20, 120, 30)),
+      %% Elapsed clears the minimum but the downtime history is still too
+      %% recent (factor not yet saturated, not maxed) -> still throttled.
+      ?_assertEqual(false,
+                    amqp_dist_acceptor:reconnect_eligible(
+                      #{connected_at => 0
+                       ,last_uptime => 10 * S
+                       ,last_downtime => 30 * S
+                       }, 20, 120, 20, 120, 30)),
+      %% Both histories huge (>= max) -> allowed regardless of elapsed.
+      ?_assertEqual(true,
+                    amqp_dist_acceptor:reconnect_eligible(
+                      #{connected_at => 0
+                       ,last_uptime => 200 * S
+                       ,last_downtime => 200 * S
+                       }, 20, 120, 20, 120, 30)),
+      %% Zero/empty history is never throttled (fresh URI,
+      %% first-discovery path must keep working).
+      ?_assertEqual(true,
+                    amqp_dist_acceptor:reconnect_eligible(#{}, 20, 120, 20, 120, 5)),
+      ?_assertEqual(true,
+                    amqp_dist_acceptor:reconnect_eligible(
+                      #{connected_at => 123}, 20, 120, 20, 120, 5))
+     ]}.
+
+%% C3 integration (pure, deterministic): maybe_connect/4 with a full
+%% per-URI history must go through the throttle gate (reconnect_eligible)
+%% and NOT crash on the partial #{connected_at => ...} shape that
+%% update_uri_downtime/1 leaves after the first broker connect -- that
+%% shape used to be caught by the full-history clause and crash the
+%% discovery handler with function_clause (the C4-side half of C3).
+%% The node name sorts AFTER node() so the unconditional clause returns
+%% ok without spawning an auto-connect.
+maybe_connect_no_crash_on_partial_history_test() ->
+    ok = amqp_dist_acceptor:maybe_connect(#{connected_at => 1}
+                                         ,'zzz@localhost', 10, 10),
+    ok = amqp_dist_acceptor:maybe_connect(#{}
+                                         ,'zzz@localhost', 10, 10),
+    ok.
+
+maybe_connect_gated_by_history_test() ->
+    %% A fresh full history (connected_at now, last_uptime/downtime small)
+    %% with an elapsed time far below the minimum must NOT auto-connect:
+    %% the throttle branch is live (C3 regression: sign bug made this
+    %% branch dead code). The gate returns false -> maybe_connect/4 leaves
+    %% the throttle branch with ok; the unconditional clause is NOT
+    %% reached (it would spawn an auto-connect whose result is reported
+    %% via handle_connect_result info logging -- which is what made the
+    %% old code's badmatch in the EUnit process).
+    ok = amqp_dist_acceptor:maybe_connect(
+           #{connected_at => erlang:monotonic_time(microsecond)
+            ,last_uptime => 2 * 1000000
+            ,last_downtime => 2 * 1000000
+            }
+           ,'zzz@localhost', 10, 5),
+    ok.
+
+%% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
 

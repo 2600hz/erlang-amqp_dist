@@ -64,6 +64,7 @@ all() ->
     ,t6_select
     ,t6_expiry
     ,t6_selfheal
+    ,t7_reconnect
     ].
 
 suite() ->
@@ -645,6 +646,62 @@ t6_selfheal(Config) ->
         ok
     after
         kill_peers([P])
+    end.
+
+%% ------------------------------------------------------------------
+%% C3 - t7_reconnect: a peer that dies and comes back must be
+%% re-discovered through the acceptor's maybe_connect path
+%%
+%% The observer peers with a "friend" node, records is_up before/after
+%% the friend is killed (expiry, C1), then the suite restarts the friend
+%% with the same name; the observer's discovery heartbeat handler must
+%% run maybe_connect (C3: sign/unit bugs used to keep the throttled
+%% branch permanently dead, and a partial URI history used to crash it)
+%% and is_up must go true again for the restarted peer.
+%% ------------------------------------------------------------------
+t7_reconnect(Config) ->
+    Dir = ?config(case_dir, Config),
+    N = integer_to_list(erlang:unique_integer([positive])),
+    UpProbe = filename:join(Dir, "t7_up_" ++ N),
+    DownProbe = filename:join(Dir, "t7_down_" ++ N),
+    {FriendName, FriendPath} = peer_name(Config, "t7f"),
+    {ObsName, ObsPath} = peer_name(Config, "t7o"),
+    {PF1, _LogF1, _} = start_peer(Config, FriendName, "t6_expiry_friend",
+                                  ["60000"], cfg(Config, default), FriendPath),
+    try
+        timer:sleep(2000),
+        {PO, LogO, _} = start_peer(Config, ObsName, "t7_reconnect",
+                                   [FriendName, UpProbe, DownProbe,
+                                    integer_to_list(?RESULT_TIMEOUT)],
+                                   cfg(Config, default), ObsPath),
+        try
+            %% First discovery observed by the observer (up probe).
+            %% wait_probe/2 returns the consult'ed probe map directly.
+            UpMap = wait_probe(UpProbe, ?RESULT_TIMEOUT),
+            true = maps:get(is_up, UpMap),
+            %% The friend halts itself ~5 s after discovery; wait for the
+            %% observer to notice the expiry (down probe).
+            DownMap = wait_probe(DownProbe, ?RESULT_TIMEOUT),
+            false = maps:get(is_up, DownMap),
+            %% Restart the friend with the SAME name: the observer's C3
+            %% reconnect path must re-discover it.
+            {PF2, LogF2, _} = start_peer(Config, FriendName, "t7_peer_stay",
+                                         ["60000"], cfg(Config, default),
+                                         FriendPath ++ ".2"),
+            try
+                Map = assert_ok_result(wait_result(ObsPath, ?RESULT_TIMEOUT), [LogO, LogF2]),
+                ct:log("t7_reconnect: ~p", [Map]),
+                true = maps:get(reconnected, Map),
+                true = maps:get(acceptor_alive, Map),
+                true = maps:get(is_up, Map)
+            after
+                kill_peers([PF2])
+            end
+        after
+            kill_peers([PO])
+        end
+    after
+        kill_peers([PF1])
     end.
 
 %% ------------------------------------------------------------------

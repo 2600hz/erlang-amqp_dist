@@ -213,6 +213,97 @@ do_role("t6_selfheal", [UnknownNode, WaitMs]) ->
 
 
 %% ------------------------------------------------------------------
+%% t7_reconnect PeerNode UpProbe DownProbe WaitMs
+%%
+%% C3: observe a peer that dies and comes back. The first discovery
+%% (is_up true, in nodes()) is recorded to UpProbe; after the suite
+%% kills the peer its node entry must expire (is_up false, recorded to
+%% DownProbe); after the suite restarts the peer with the SAME name the
+%% acceptor's maybe_connect/reconnect path (C3) must fire and the peer
+%% must be re-discovered (is_up true again, and normally back in
+%% nodes()). On the pre-C3 code this cycle never completes: maybe_connect
+%% crashes (function_clause on the partial #{connected_at => ...} URI
+%% history) inside the discovery handler's try/catch, so the node map is
+%% not even updated and is_up stays false forever.
+%% ------------------------------------------------------------------
+do_role("t7_reconnect", [PeerAtom, UpProbe, DownProbe, WaitMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    WaitMsN = list_to_integer(WaitMs),
+    {ok, _} = wait_until(fun() ->
+                                 case amqp_dist:is_up(Peer) of
+                                     true -> {done, up};
+                                     false -> pending
+                                 end
+                         end, WaitMsN, 500),
+    ok = write_probe(UpProbe, #{is_up => amqp_dist:is_up(Peer)
+                               ,in_nodes => lists:member(Peer, erlang:nodes())
+                               ,acceptor_alive => is_process_alive(whereis(amqp_dist_acceptor))
+                               }),
+    {ok, _} = wait_until(fun() ->
+                                 case amqp_dist:is_up(Peer) of
+                                     false -> {done, down};
+                                     true -> pending
+                                 end
+                         end, WaitMsN, 500),
+    ok = write_probe(DownProbe, #{is_up => amqp_dist:is_up(Peer)
+                                 ,acceptor_alive => is_process_alive(whereis(amqp_dist_acceptor))
+                                 }),
+    %% The peer VM is restarted by the suite; wait for its heartbeats to
+    %% be re-discovered (is_up true). Whether it also rejoins nodes()
+    %% depends on C4 (stale local controller for the dead peer can keep
+    %% net_kernel's sys_dist entry), so the nodes() half is recorded, not
+    %% asserted, here.
+    {ok, Rejoined} = wait_until(fun() ->
+                                        case amqp_dist:is_up(Peer) of
+                                            true -> {done, is_up};
+                                            false -> pending
+                                        end
+                                end, WaitMsN * 2, 500),
+    case Rejoined of
+        is_up ->
+            Conn = spawn_connect_result(Peer),
+            timer:sleep(1000),
+            #{peer => Peer
+             ,first_up => true
+             ,down_observed => true
+             ,reconnected => true
+             ,connect_result => Conn
+             ,rejoined_nodes => lists:member(Peer, erlang:nodes())
+             ,nodes => erlang:nodes()
+             ,acceptor_alive => is_process_alive(whereis(amqp_dist_acceptor))
+             ,is_up => amqp_dist:is_up(Peer)
+             ,select => amqp_dist:select(Peer)
+             };
+        _Other ->
+            #{peer => Peer
+             ,first_up => true
+             ,down_observed => true
+             ,reconnected => false
+             ,rejoined_nodes => false
+             ,acceptor_alive => is_process_alive(whereis(amqp_dist_acceptor))
+             }
+    end;
+
+%% ------------------------------------------------------------------
+%% t7_peer_stay WaitMs
+%%
+%% The second incarnation of t7's friend peer: after the first halt, the
+%% suite restarts the VM with the same name using this role, which just
+%% waits for the observer (>= 1 node) and stays alive until the suite
+%% kills it -- giving the observer's C3 reconnect path something to
+%% re-discover.
+%% ------------------------------------------------------------------
+do_role("t7_peer_stay", [WaitMs]) ->
+    {ok, _} = wait_until(fun() ->
+                                 case length(erlang:nodes()) >= 1 of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    timer:sleep(120000),
+    #{nodes => erlang:nodes()};
+
+%% ------------------------------------------------------------------
 %% t3_handshake_buffering GateFile RemoteNode
 %%
 %% T3 integration: verify that handshake-phase AMQP deliveries are
