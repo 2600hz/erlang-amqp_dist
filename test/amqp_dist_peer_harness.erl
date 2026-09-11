@@ -207,6 +207,7 @@ do_role("ping_peer", [PeerAtom, WaitMs]) ->
                  _ -> element(5, Address)
              end,
     %% #net_address{address, host, protocol, family}
+    Df = dflags(),
     #{pong => Pong
      ,local_seen_from_peer => Local
      ,got_peer => lists:member(Peer, erlang:nodes())
@@ -220,6 +221,8 @@ do_role("ping_peer", [PeerAtom, WaitMs]) ->
      ,select => amqp_dist:select(Peer)
      ,is_up_unknown => amqp_dist:is_up(?unknown_node)
      ,select_unknown => amqp_dist:select(?unknown_node)
+     ,dflags_default => maps:get(default, Df)
+     ,dflags_mandatory => maps:get(mandatory, Df)
      };
 %%
 %% Explicit initiator of the T1 connection: waits until the peer
@@ -413,6 +416,16 @@ ready(WaitMs) ->
                          end, WaitMs, 500),
     timer:sleep(500),
     ok.
+
+%% erts_internal:get_dflags/0 returns
+%%   {erts_dflags, Default, Mandatory, Addable, Rejectable, StrictOrder}
+%% Same call dist_util/erts use to build #hs_data.this_flags. Recorded in
+%% peer results so the cross-version suite can assert the mandatory dist
+%% flag set is identical across OTP 26/27/28 (see PLAN T1 cross-version).
+dflags() ->
+    {erts_dflags, Default, Mandatory, _Addable, _Rejectable, _StrictOrder} =
+        erts_internal:get_dflags(),
+    #{default => Default, mandatory => Mandatory}.
 
 spawn_echo() ->
     echo_loop().

@@ -10,6 +10,7 @@
 %% otherwise (init_per_suite guard).
 %%
 %%   t1_handshake                T1: mutual discovery + rpc + node_info
+%%   t1_cross_version            T1: OTP 26 <-> OTP 28 mutual discovery + rpc
 %%   t1_teardown_initiator_first T1: stop the explicit initiator first
 %%   t1_teardown_acceptor_first  T1: stop the acceptor first
 %%   t2_simultaneous             T2: gated simultaneous connect_node (xN)
@@ -31,6 +32,20 @@
 -define(COOKIE, "change_me").
 -define(T2_RUNS, 3).
 -define(TEARDOWN_TRIES, 2).
+%% Per-OTP-major build profiles (PLAN.md Phase 0) and their local Erlang
+%% installs. Override the install root with $AMQP_DIST_ERLANGS to match a
+%% machine where the erls live elsewhere.
+-define(OTP_PROFILES, [{otp26, "26.2.5"}
+                      ,{otp27, "27.3.4.15"}
+                      ,{otp28, "28.5.0.4"}
+                      ]).
+-define(AMQP_DIST_ERLANGS_DEFAULT, "/home/james/local/lib/erlangs").
+%% OTP-expert verified: dist_util mandatory flag set is identical across
+%% OTP 26.2.5 and 28.5.0.4 (runtime erts_internal:get_dflags#mandatory =
+%% 16#403070F94 on both); the only default-flag delta is DFLAG_ALTACT_SIG
+%% (0x2000000000, 28-only, "hopefully"/non-mandatory).
+-define(OTP_MANDATORY_DFLAGS, 16#403070F94).
+-define(DFLAG_ALTACT_SIG, 16#2000000000).
 
 %% ------------------------------------------------------------------
 %% CT callbacks
@@ -38,6 +53,7 @@
 
 all() ->
     [t1_handshake
+    ,t1_cross_version
     ,t1_teardown_initiator_first
     ,t1_teardown_acceptor_first
     ,t2_simultaneous
@@ -127,6 +143,81 @@ t1_handshake(Config) ->
 is_pid2(P) when is_pid(P) -> true;
 is_pid2({sanitized_pid, _}) -> true;
 is_pid2(_) -> false.
+
+%% ------------------------------------------------------------------
+%% T1 - cross-version handshake: OTP 26.2.5 <-> OTP 28.5.0.4
+%%
+%% Same mutual-discovery scenario as t1_handshake, but peer A runs the
+%% OTP 26 beams (built by the 'otp26' rebar3 profile) under the OTP 26
+%% erl while peer B runs the OTP 28 beams/profile. Both ends use their
+%% own OTP's dist_util/net_kernel/amqp_dist, so this pins the dist
+%% handshake wire-compat across majors (T1 cross-version).
+%%
+%% OTP-expert note (verified against 26.2.5/28.5.0.4 sources + VMs): the
+%% handshake is byte-identical; mandatory dflags are identical
+%% (16#403070F94); the only default-flag delta is DFLAG_ALTACT_SIG
+%% (0x2000000000), which is non-mandatory and downgrades gracefully.
+%% We therefore assert: (a) same relaxed connection invariant as
+%% t1_handshake, (b) identical mandatory dflag sets on both peers,
+%% (c) the default-flag difference is exactly ALTACT_SIG, and
+%% (d) mandatory matches the known OTP 26/28 constant as a future-OTP
+%% tripwire. Skipped when the other profile's OTP + _build tree is not
+%% present (e.g. only one OTP was built).
+%% ------------------------------------------------------------------
+t1_cross_version(Config) ->
+    Profiles = [otp26, otp28],
+    case cross_otp_ready(Profiles) of
+        false ->
+            {skip, "cross-OTP installs/builds not present; build with both "
+             "`rebar3 as otp26 eunit` and `rebar3 as otp28 eunit` first"};
+        true ->
+            {AName, BName, PathA, PathB} = peer_names(Config, "xv"),
+            SpecA = cross_peer_spec(otp26),
+            SpecB = cross_peer_spec(otp28),
+            {PA, LogA, _} = start_peer(Config, AName, "ping_peer",
+                                       [BName, ?SETTIME],
+                                       cfg(Config, default), PathA, SpecA),
+            timer:sleep(2000),
+            {PB, LogB, _} = start_peer(Config, BName, "ping_peer",
+                                       [AName, ?SETTIME],
+                                       cfg(Config, default), PathB, SpecB),
+            try
+                MAPA = assert_ok_result(wait_result(PathA, ?RESULT_TIMEOUT), [LogA, LogB]),
+                MAPB = assert_ok_result(wait_result(PathB, ?RESULT_TIMEOUT), [LogA, LogB]),
+                %% Same relaxed connection invariant as t1_handshake (the
+                %% carrier can form a one-sided data path in fresh pairs;
+                %% re-tighten after C1/C3/C4).
+                ApeersConnected = maps:get(got_peer, MAPA) orelse maps:get(is_up, MAPA),
+                BpeersConnected = maps:get(got_peer, MAPB) orelse maps:get(is_up, MAPB),
+                true = ApeersConnected orelse BpeersConnected,
+                case {ApeersConnected, BpeersConnected} of
+                    {true, _} ->
+                        true = maps:get(pong, MAPA) =:= list_to_atom(BName);
+                    {false, true} ->
+                        true = maps:get(pong, MAPB) =:= list_to_atom(AName);
+                    {false, false} -> ok
+                end,
+                %% dist_util flag-negotiation compatibility across majors:
+                %% mandatory flag sets must be identical on both peers and
+                %% must match the OTP 26/28 constant; the only default-flag
+                %% delta must be exactly DFLAG_ALTACT_SIG.
+                DM26 = maps:get(dflags_mandatory, MAPA),
+                DM28 = maps:get(dflags_mandatory, MAPB),
+                DD26 = maps:get(dflags_default, MAPA),
+                DD28 = maps:get(dflags_default, MAPB),
+                true = DM26 =:= DM28,
+                true = DM26 =:= ?OTP_MANDATORY_DFLAGS,
+                true = (DD28 bxor DD26) =:= ?DFLAG_ALTACT_SIG,
+                ct:log("t1_cross_version: A(26) =~n~p~n B(28) =~n~p",
+                       [MAPA, MAPB]),
+                ct:log("dflags: 26 mandatory=~p default=~p; "
+                       "28 mandatory=~p default=~p",
+                       [DM26, DD26, DM28, DD28]),
+                ok
+            after
+                kill_peers([PA, PB])
+            end
+    end.
 
 %% ------------------------------------------------------------------
 %% T1 - teardown order: stop the initiator first, then the acceptor
@@ -524,11 +615,20 @@ peer_names(Config, Prefix) ->
 %% Start an amqp_dist peer named FullName running ROLE with RoleArgs
 %% using CfgFile, writing to ResultFile. Returns {OsPid, LogFile, ResultFile}.
 start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile) ->
+    start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile, undefined).
+
+%% Spec100 := undefined                     -> use the CT runner's erl + code path
+%% Spec := #{erl := ErlPath, pa := PaArgs}  -> use a specific OTP's erl and
+%%                                             -pa dirs (cross-version peers)
+start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile, undefined) ->
+    start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile,
+               #{erl => os:find_executable("erl"), pa => peer_pa_args()});
+start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile,
+           #{erl := Erl, pa := Pa}) ->
     Work = ?config(work_dir, Config),
     LogFile = filename:join(Work, atom_or_string_to_filename(FullName) ++ ".log"),
-    Erl = os:find_executable("erl"),
     Args = [Erl
-           | peer_pa_args()
+           | Pa
             ++ ["-noshell"
                ,"-proto_dist", "amqp"
                ,"-no_epmd"
@@ -577,6 +677,88 @@ repo_abs(Dir) ->
         absolute -> Dir;
         _ -> filename:join(Root, Dir)
     end.
+
+repo_root() ->
+    repo_abs(".").
+
+%% ------------------------------------------------------------------
+%% Cross-version peer support (T1 cross-version)
+%%
+%% Each OTP major has its own per-OTP rebar3 profile (_build/otpNN) and
+%% its own erl install (root under $AMQP_DIST_ERLANGS or the default).
+%% A cross-version peer must run the OTHER OTP's erl with -pa into that
+%% OTP's profile ebin/test dirs: OTP >= 28 beams cannot be loaded by OTP
+%% 26 (PLAN.md Phase 0 harness finding, OTP-19285 long-atom AtU8).
+%% ------------------------------------------------------------------
+
+otp_version(Profile) ->
+    proplists:get_value(Profile, ?OTP_PROFILES).
+
+otp_install_root() ->
+    case os:getenv("AMQP_DIST_ERLANGS") of
+        false -> ?AMQP_DIST_ERLANGS_DEFAULT;
+        Root -> Root
+    end.
+
+otp_install_dir(Profile) ->
+    filename:join(otp_install_root(), otp_version(Profile)).
+
+%% All ebin dirs under a profile's lib trees (_build/otpNN/otpNN+test/lib
+%% and _build/otpNN/default/lib), plus the profile's harness/test beam dir.
+profile_pa_dirs(Profile) ->
+    Build = filename:join(repo_root(), "_build"),
+    PTxt = atom_to_list(Profile),
+    TestLib = filename:join([Build, PTxt, PTxt ++ "+test", "lib"]),
+    DefaultLib = filename:join([Build, PTxt, "default", "lib"]),
+    EbinDirs = lists:append([find_ebin_dirs(D) || D <- [TestLib, DefaultLib]]),
+    HarnessDir = filename:join([Build, PTxt, PTxt ++ "+test",
+                                "lib", "amqp_dist", "test"]),
+    Dirz = case filelib:is_dir(HarnessDir) of
+               true -> [HarnessDir | EbinDirs];
+               false -> EbinDirs
+           end,
+    Pa = lists:append([["-pa", Dir] || Dir <- lists:usort(Dirz)]),
+    ct:log("profile ~p pa: ~p", [Profile, Pa]),
+    Pa.
+
+find_ebin_dirs(Dir) ->
+    case filelib:is_dir(Dir) of
+        true -> dirs_rec(Dir, []);
+        false -> []
+    end.
+
+dirs_rec(Dir, Acc) ->
+    case filename:basename(Dir) of
+        "ebin" ->
+            [Dir | Acc];
+        _ ->
+            case file:list_dir(Dir) of
+                {ok, Entries} ->
+                    lists:foldl(
+                      fun(E, A) ->
+                              Sub = filename:join(Dir, E),
+                              case filelib:is_dir(Sub) of
+                                  true -> dirs_rec(Sub, A);
+                                  false -> A
+                              end
+                      end, Acc, Entries);
+                {error, _} ->
+                    Acc
+            end
+    end.
+
+cross_peer_spec(Profile) ->
+    #{erl => filename:join([otp_install_dir(Profile), "bin", "erl"]),
+      pa => profile_pa_dirs(Profile)}.
+
+%% The cross-version case needs BOTH OTP installs (bin/erl present) and
+%% both profiles' _build trees (at least one ebin dir each).
+cross_otp_ready(Profiles) ->
+    lists:all(
+      fun(P) ->
+              filelib:is_file(filename:join([otp_install_dir(P), "bin", "erl"]))
+                  andalso profile_pa_dirs(P) =/= []
+      end, Profiles).
 
 is_beam_dir(Dir) ->
     try
