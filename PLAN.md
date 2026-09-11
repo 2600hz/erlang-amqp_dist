@@ -1,7 +1,7 @@
 # PLAN — amqp_dist review follow-up
 
 Status: DRAFT (from code review of `amqp_dist`, `amqp_dist_node`, `amqp_dist_acceptor`,
-`amqp_dist.hrl`; cross-checked against OTP 26/28 `dist_util`, `inet_tcp_dist`,
+`amqp_dist.hrl`; cross-checked against OTP 26/27/28 `dist_util`, `inet_tcp_dist`,
 `net_kernel` behavior).
 
 Progress: **Phase 0 (regression tests) is under way — the unit-level part of T3/T4/T6/T7
@@ -314,7 +314,7 @@ Why it matters:
 
 Caveats / things to validate:
 
-- Verify against the target OTP minimum (26) and current (28) that the field stays
+- Verify against the target OTP minimum (26), 27 and current (28) that the field stays
   unused; decide whether to keep the field and document it, or remove it.
 - The real compatibility surface is flag negotiation and `recv_complement` for old
   `'n'` senders (pre-OTP-25) — confirm whether the AMQP carrier needs to support old
@@ -609,14 +609,14 @@ Harness notes:
 
 ### Definition of done for Phase 0
 
-- [ ] All of T1–T7 are committed and green on the current code, on OTP 26 and 28 (T1
+- [ ] All of T1–T7 are committed and green on the current code, on OTP 26, 37 and 28 (T1
       cross-version at minimum), with and without a broker where applicable.
   - [x] T7, T3-unit, T4-unit, T6-unit  (**done**, commit `1201cce`)
   - [x] T1, T2, T5, T4-int, T6-int (**done**, CT suite `test/amqp_dist_SUITE.erl`,
         green on OTP 26.2.5, 27.3.4.15, 28.5.0.4)
   - [x] T3-int (✅ `t3_handshake_buffering`, real-broker handshake-phase buffering
         + send_pending flush; data plane covered by T1/T2)
-  - [ ] T1 cross-version (OTP 26 ↔ OTP 28) — needs per-OTP beam builds
+  - [ ] T1 cross-version (OTP 26 ↔ OTP 27, OTP 26 ↔ OTP 28, OTP 27 ↔ OTP 28) — needs per-OTP beam builds
 - [ ] Each C/M/m fix branch starts from this green baseline and must keep T1–T7 green
       (extending them where the fix changes observable behavior, e.g. C1 → T6 expiry
       sub-case).
@@ -636,7 +636,7 @@ iolist send path.
 - Assert `net_kernel:get_node_info(Peer)` shows `{address, #net_address{family =
   amqp, protocol = amqp}}` and `state = up` — exercises `f_address`/`f_getll` +
   `do_setnode`.
-- Repeat with <OTP 26 node> ↔ <OTP 28 node> (if both ends are amqp_dist): asserts
+- Repeat with <OTP 26 node>, <OTP 27 node>, and <OTP 28 node> combinations (if both ends are amqp_dist): asserts
   dist_util flag negotiation (mandatory flags, `'N'` challenge) does not depend on
   `other_version`/`this_flags` values. If cross-version fails, that failure is the
   finding — record it before changing anything.
@@ -644,7 +644,7 @@ iolist send path.
   `setup` paths) to pin down symmetrical handshake.
 
 Currently-implemented scope: same-version mutual handshake + teardown orders are
-covered; cross-version (OTP 26 ↔ 28) still needs per-OTP beam builds (see harness
+covered; cross-version (OTP 26,27,28 combinations) still needs per-OTP beam builds (see harness
 findings). NOTE: the two-way `nodes()` invariant is relaxed to "at least one side
 connected + rpc" because the current code frequently ends up with a one-sided data
 path (see harness findings); re-tighten after C1/C3/C4.
