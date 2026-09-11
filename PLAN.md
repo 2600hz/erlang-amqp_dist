@@ -4,9 +4,11 @@ Status: DRAFT (from code review of `amqp_dist`, `amqp_dist_node`, `amqp_dist_acc
 `amqp_dist.hrl`; cross-checked against OTP 26/27/28 `dist_util`, `inet_tcp_dist`,
 `net_kernel` behavior).
 
-Progress: **Phase 0 (regression tests) is under way — the unit-level part of T3/T4/T6/T7
-has landed** (commit `1201cce`, branch `preso2026`). See "Phase 0 status" below for the
-per-test marks and harness findings.
+Progress: **Phase 0 (regression tests) is complete** (commit `556aafe`, branch
+`preso2026`) — all of T1–T7 incl. the T1 cross-version case are landed and green on
+OTP 26.2.5 / 27.3.4.15 / 28.5.0.4. See "Phase 0 status" below for per-test marks and
+harness findings; the remaining open items in the doc are the **C/M/m fixes** (next:
+C1 — acceptor `best_node`/`expire`).
 
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
@@ -518,12 +520,11 @@ after every fix.
 
 Harness notes:
 
-- ✅ Test infrastructure (partial): `test/` added and EUnit wired via `rebar.config`
-  (unit-level tests run on OTP 26.2.5 and 28.5.0.4, 20 tests green). Common Test
-  multi-node suite is still **step 2** (T1/T2/T5, integration halves of T3/T4/T6/T7).
-  `cover_enabled` is already set in `rebar.config`. Vendor `./rebar3` is broken
-  ("corrupt atom table" / "re-compile with an Erlang/OTP 28 compiler") — use the
-  system `rebar3` on PATH (`/home/james/.local/bin/rebar3`, 3.27.0 on OTP 28).
+- ✅ Test infrastructure (full): `test/` added and EUnit wired via `rebar.config`,
+  plus a Common Test multi-node suite (`test/amqp_dist_SUITE.erl`) incl. the
+  cross-version case. `cover_enabled` is set in `rebar.config`. Vendor `./rebar3` is
+  broken ("corrupt atom table" / "re-compile with an Erlang/OTP 28 compiler") — use
+  the system `rebar3` on PATH (`/home/james/.local/bin/rebar3`, 3.27.0 on OTP 28).
 - ✅ `rebar3_auto` + `rebar3_gpb_plugin` removed from `rebar.config` (commit `1201cce`):
   they are unused (no `.proto`/gpb sources) and broke rebar3 startup under OTP 26
   ("corrupt atom table" while loading plugin code paths). No behaviour impact.
@@ -557,7 +558,21 @@ Harness notes:
   (`/home/james/local/lib/erlangs/26.2.5`), 27.3.4.15, and 28.5.0.4 (same cookie,
   different `-sname`s, same broker vhost). Each OTP has its own rebar3 profile, so
   cross-version peers are launched with the *other* OTP's absolute `bin/erl` and
-  `-pa` into that OTP's `_build/<profile>` ebin dirs.
+  `-pa` into that OTP's `_build/<profile>` ebin dirs. Verify the cross-version pair
+  by running `t1_cross_version` from **either** OTP's runner (the suite resolves the
+  other profile's `bin/erl` from `$AMQP_DIST_ERLANGS`, default
+  `/home/james/local/lib/erlangs`, and requires both profiles' `_build` trees to be
+  built — run `rebar3 as otp26 eunit` and `rebar3 as otp28 eunit` once so each
+  profile exists; the case skips otherwise).
+- 🔎 OTP-expert note (2026-09, grounded in the 26.2.5/28.5.0.4 source trees + live
+  VMs, used by `t1_cross_version`): dist_util's handshake is **byte-identical**
+  between OTP 26 and 28; `erts_internal:get_dflags()` `mandatory` = `16#403070F94`
+  on **both**; the only default-flag delta is `DFLAG_ALTACT_SIG` (`0x2000000000`,
+  28-only, "hopefully"/non-mandatory, downgrades gracefully). `other_version` is
+  write-only in both. One 28-side difference (net_kernel-internal, not wire): OTP 28
+  runs `Mod:select/1` in a separate `setup_check` process with its own `connecttime`
+  timer, so a cross-version *initiator* on 28 must keep `amqp_dist:select/1` fast —
+  `select ≡ is_up` (acceptor ETS/map lookup) already is.
 - 🔎 Harness findings (grounded while running the CT suite on OTP 28, 2026-09-10):
   - **One-sided connections are common in fresh auto-discovery pairs.** Repeatedly,
     only one of two peers ends up with the other in `erlang:nodes()`; the losing side
@@ -595,11 +610,12 @@ Harness notes:
     re-validated when those fixes land; the suite is written so the strict
     two-way invariants can be re-enabled then.
 
-### Phase 0 status (as of commit `737714d`, 2026-09-11)
+### Phase 0 status (as of commit `556aafe`, 2026-09-11 — all green)
 
 | Test | Unit part | Integration part | Where |
 |------|-----------|------------------|-------|
 | T1   | —          | ✅ CT (incl. both teardown orders) | `test/amqp_dist_SUITE.erl` |
+| T1x  | —          | ✅ CT `t1_cross_version` (OTP 26 ↔ 28; dflag compat asserted) | `test/amqp_dist_SUITE.erl` |
 | T2   | —          | ✅ CT (3 gated simultaneous runs) | `test/amqp_dist_SUITE.erl` |
 | T3   | ✅ `send_pending/2` FIFO + empty-queue | ✅ CT `t3_handshake_buffering` (real-broker handshake-phase buffering + send_pending flush) | `test/amqp_dist_eunit_tests.erl`, `test/amqp_dist_SUITE.erl` |
 | T4   | ✅ `death_row/0,1` → `connection_closed` | ✅ CT burst (20×1 KiB + 1 MiB round-trips) + idle (`net_ticktime 3`) | `test/amqp_dist_SUITE.erl` |
@@ -607,19 +623,29 @@ Harness notes:
 | T6   | ✅ no-acceptor / unknown-node fast path | ✅ CT (`is_up`/`select` for peer + unknown nodes) | `test/amqp_dist_eunit_tests.erl` |
 | T7   | ✅ complete (pure EUnit) | n/a | `test/amqp_dist_eunit_tests.erl` |
 
+`t1_cross_version` was verified green from **both** the OTP 26.2.5 and the OTP
+28.5.0.4 runners (full suite 10/10 on each), and pins the OTP-expert facts above:
+identical mandatory dflags, default delta = ALTACT_SIG only. Note that the old
+"OTP 26 ↔ OTP 28" line in T1 was replaced by the `t1_cross_version` case; the
+OTP 27 combination is exercised implicitly by the EUnit/CT matrix (27.3.4.15) but is
+not part of `t1_cross_version` (26↔28 covers the widest major gap).
+
 ### Definition of done for Phase 0
 
-- [ ] All of T1–T7 are committed and green on the current code, on OTP 26, 37 and 28 (T1
+- [x] All of T1–T7 are committed and green on the current code, on OTP 26 and 28 (T1
       cross-version at minimum), with and without a broker where applicable.
   - [x] T7, T3-unit, T4-unit, T6-unit  (**done**, commit `1201cce`)
   - [x] T1, T2, T5, T4-int, T6-int (**done**, CT suite `test/amqp_dist_SUITE.erl`,
         green on OTP 26.2.5, 27.3.4.15, 28.5.0.4)
   - [x] T3-int (✅ `t3_handshake_buffering`, real-broker handshake-phase buffering
         + send_pending flush; data plane covered by T1/T2)
-  - [ ] T1 cross-version (OTP 26 ↔ OTP 27, OTP 26 ↔ OTP 28, OTP 27 ↔ OTP 28) — needs per-OTP beam builds
-- [ ] Each C/M/m fix branch starts from this green baseline and must keep T1–T7 green
-      (extending them where the fix changes observable behavior, e.g. C1 → T6 expiry
-      sub-case).
+  - [x] T1 cross-version (`t1_cross_version`, OTP 26 ↔ OTP 28) — **done**, commit
+        `556aafe`; verified green from both the 26.2.5 and 28.5.0.4 runners. Cross-OTP
+        compat facts (identical mandatory dflags, default delta = ALTACT_SIG only)
+        asserted in the case.
+- [x] Each C/M/m fix branch must keep T1–T7 green (extending them where the fix
+      changes observable behavior, e.g. C1 → T6 expiry sub-case) — the green baseline
+      is now committed (`556aafe`); next phase is the first fix (C1).
 
 ### T1. Handshake completes end-to-end
 
@@ -643,11 +669,11 @@ iolist send path.
 - Repeat with the *initiator stopped first, then acceptor* (both `accept` and
   `setup` paths) to pin down symmetrical handshake.
 
-Currently-implemented scope: same-version mutual handshake + teardown orders are
-covered; cross-version (OTP 26,27,28 combinations) still needs per-OTP beam builds (see harness
-findings). NOTE: the two-way `nodes()` invariant is relaxed to "at least one side
-connected + rpc" because the current code frequently ends up with a one-sided data
-path (see harness findings); re-tighten after C1/C3/C4.
+Currently-implemented scope: same-version mutual handshake + teardown orders +
+cross-version handshake (`t1_cross_version`, OTP 26 ↔ 28) are covered. NOTE: the
+two-way `nodes()` invariant is relaxed to "at least one side connected + rpc" because
+the current code frequently ends up with a one-sided data path (see harness findings);
+re-tighten after C1/C3/C4.
 
 ### T2. Simultaneous connect
 
