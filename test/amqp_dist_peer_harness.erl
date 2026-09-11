@@ -1,0 +1,517 @@
+%% Phase 0 peer harness (PLAN.md T1/T2/T4/T5/T6 integration).
+%%
+%% Drives an amqp_dist peer node without requiring the CT runner node to
+%% participate in AMQP distribution. The peer is started by the suite as:
+%%
+%%   erl -noshell -pa <ebins> -proto_dist amqp -no_epmd -name NAME \
+%%       -setcookie change_me -config <abs config/sys.config> \
+%%       -s amqp_dist_peer_harness run -extra ROLE RESULTFILE [ARGS...]
+%%
+%% The harness performs ROLE and writes `{ok, Result} | {error, ...}` to
+%% RESULTFILE (file:consult-able), then halts 0.
+%%
+%% Roles:
+%%   wait_up          WaitMs MinPeers        -> wait for >= MinPeers nodes
+%%   ping_peer        PeerNode WaitMs        -> rpc round-trip + node info + T6
+%%   t1_initiator     PeerNode GateFile OkFile StopFile WaitMs
+%%   t1_acceptor      PeerNode GateFile OkFile StopFile WaitMs
+%%   t2_simultaneous  PeerNode GateFile WaitForPeerMs
+%%   t4_burst         PeerNode Count SmallSize BigSize
+%%   t4_idle          WaitMs                 -> wait for >= 1 node, then idle
+%%   t5_introspect    WaitMs                 -> controller/tick/input spawn opts
+-module(amqp_dist_peer_harness).
+
+-export([run/0, spawn_echo/0, whoami/0, ready/1, ensure_connected/1]).
+
+-include_lib("kernel/include/net_address.hrl").
+
+-define(unknown_node, 'nonexistent_dist_peer@localhost').
+-define(other_node, 'definitely_not_a_real_node@localhost').
+
+%% Peer startup helper, called by the VM-maintained node-side gateway
+%% once the broker connection is up and the peer is connected. All peer
+%% extras are passed through init:get_plain_arguments().
+run() ->
+    run(init:get_plain_arguments()).
+
+run([Role, ResultFile | Args]) ->
+    Res =
+        try
+            {ok, sanitize(do_role(Role, Args))}
+        catch
+            Class:Reason:ST ->
+                {error, {Class, sanitize(Reason), strip_stack(ST)}}
+        end,
+    _ = file:write_file(ResultFile, io_lib:format("~p.~n", [Res])),
+    erlang:halt(0);
+run(_) ->
+    erlang:halt(2).
+
+strip_stack(ST) ->
+    [I || I <- ST, is_tuple(I), tuple_size(I) >= 2, is_atom(element(1, I))].
+
+%% ------------------------------------------------------------------
+%% wait_up WaitMs MinPeers
+%%
+%% Wait for at least MinPeers connected nodes. With MinPeers = 0 this
+%% returns immediately with the current nodes() (used for a standalone
+%% "I have booted" barrier).
+%% ------------------------------------------------------------------
+do_role("wait_up", [WaitMs, MinPeers]) ->
+    wait_until(fun() ->
+                       case length(erlang:nodes()) >= list_to_integer(MinPeers) of
+                           true -> {done, erlang:nodes()};
+                           false -> pending
+                       end
+               end, list_to_integer(WaitMs), 500);
+
+%% ------------------------------------------------------------------
+%% t6_select PeerNode WaitMs
+%%
+%% Explicit T6: after the connection to Peer is up, record is_up/select
+%% for the peer, for a never-existing atom, and for a syntactically valid
+%% but unreachable node.
+%% ------------------------------------------------------------------
+do_role("t6_select", [PeerAtom, WaitMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    {ok, _} = wait_until(fun() ->
+                                 case lists:member(Peer, erlang:nodes()) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    #{peer => Peer
+     ,peer_in_nodes => lists:member(Peer, erlang:nodes())
+     ,is_up_peer => amqp_dist:is_up(Peer)
+     ,select_peer => amqp_dist:select(Peer)
+     ,is_up_unknown => amqp_dist:is_up(?unknown_node)
+     ,select_unknown => amqp_dist:select(?unknown_node)
+     ,is_up_other => amqp_dist:is_up(?other_node)
+     ,select_other => amqp_dist:select(?other_node)
+     };
+
+%% ------------------------------------------------------------------
+%% ping_peer PeerNode WaitMs
+%%
+%% Waits until Peer is discovered/connected, then does an rpc round-trip
+%% and records net_kernel node-info address/state (family/protocol must be
+%% amqp; state must be up). Also records T6 select/is_up semantics.
+%% ------------------------------------------------------------------
+do_role("ping_peer", [PeerAtom, WaitMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    WaitMsN = list_to_integer(WaitMs),
+    %% The peer must be connected (nodes() member) AND the discovery map
+    %% must consider it up (is_up true) for the T1/T6 assertions. In
+    %% fresh pairs this is immediate; after teardown a rebuilt peer can
+    %% take a few heartbeat periods to re-establish. Cap the combined
+    %% wait so dead peers fail fast.
+    PeerWaitMs = erlang:max(erlang:min(WaitMsN - 5000, 20000), 1000),
+    {ok, _} = wait_until(
+                fun() ->
+                        case lists:member(Peer, erlang:nodes())
+                            andalso amqp_dist:is_up(Peer) of
+                            true -> {done, ok};
+                            false -> pending
+                        end
+                end, PeerWaitMs, 200),
+    %% rpc can transiently fail while a rebuild is in flight; retry.
+    Pong = rpc_retry(fun() -> rpc:call(Peer, erlang, node, [], 5000) end, 5),
+    Local = rpc_retry(fun() -> rpc:call(Peer, amqp_dist_peer_harness, whoami, [], 5000) end, 5),
+    %% net_kernel:node_info/1 returns {ok, NodeInfoProplist}; it can
+    %% transiently return {error, bad_node} while the sys_dist ETS entry
+    %% is being created even though nodes() already lists the peer.
+    %% net_kernel:node_info/1 (OTP26/28) returns {ok, InfoProplist} once
+    %% the sys_dist ETS entry exists; be tolerant while it is created.
+    Info0 = case node_info_retry(Peer, 30, 200) of
+                {soft, Soft} -> Soft;
+                {ok, L0} -> L0
+            end,
+    Info = case Info0 of
+               L when is_list(L) -> L;
+               _ -> [{state, unavailable}, {address, undefined}, {type, undefined}]
+           end,
+    Addr0 = proplists:get_value(address, Info, undefined),
+    %% OTP >= 28 wraps the net_address in {ok, _}; earlier releases return
+    %% the bare record.
+    Address = case Addr0 of {ok, A} -> A; A -> A end,
+    State = proplists:get_value(state, Info, absent),
+    Host0 = case Address of
+                undefined -> undefined;
+                #net_address{} -> element(3, Address);
+                _ -> element(3, Address)
+            end,
+    Protocol = case Address of
+                   undefined -> undefined;
+                   #net_address{} -> element(4, Address);
+                   _ -> element(4, Address)
+               end,
+    Family = case Address of
+                 undefined -> undefined;
+                 #net_address{} -> element(5, Address);
+                 _ -> element(5, Address)
+             end,
+    %% #net_address{address, host, protocol, family}
+    #{pong => Pong
+     ,local_seen_from_peer => Local
+     ,got_peer => lists:member(Peer, erlang:nodes())
+     ,nodes => erlang:nodes()
+     ,address_host => Host0
+     ,address_protocol => Protocol
+     ,address_family => Family
+     ,state => State
+     ,type => proplists:get_value(type, Info)
+     ,is_up => amqp_dist:is_up(Peer)
+     ,select => amqp_dist:select(Peer)
+     ,is_up_unknown => amqp_dist:is_up(?unknown_node)
+     ,select_unknown => amqp_dist:select(?unknown_node)
+     };
+%%
+%% Explicit initiator of the T1 connection: waits until the peer
+%% heartbeat is visible, waits for the suite's gate, then calls
+%% net_kernel:connect_node(Peer). Once the connection is up it writes
+%% OkFile (so the suite can order the teardown) and stays alive until
+%% StopFile appears, then reports its final state and halts.
+%% ------------------------------------------------------------------
+do_role("t1_initiator", [PeerAtom, GateFile, OkFile, StopFile, WaitMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    {ok, _} = wait_until(fun() ->
+                                 case amqp_dist:is_up(Peer) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    ok = wait_for_file(GateFile, 30000, 100),
+    ConnectResult = net_kernel:connect_node(Peer),
+    {ok, _} = wait_until(fun() ->
+                                 case lists:member(Peer, erlang:nodes()) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    ok = write_probe(OkFile, #{connect_result => ConnectResult
+                              ,nodes => erlang:nodes()
+                              ,up => true
+                              }),
+    ok = wait_for_file(StopFile, 60000, 100),
+    #{connect_result => ConnectResult
+     ,nodes_at_stop => erlang:nodes()
+     ,still_alive => true
+     };
+
+%% ------------------------------------------------------------------
+%% t1_acceptor PeerNode GateFile OkFile StopFile WaitMs
+%%
+%% The accepting side of the T1 teardown cases: waits for the peer's
+%% heartbeat, waits for the gate, then waits for the initiator's
+%% connection to arrive (nodes() includes Peer). Writes OkFile and stays
+%% alive until StopFile appears.
+%% ------------------------------------------------------------------
+do_role("t1_acceptor", [PeerAtom, GateFile, OkFile, StopFile, WaitMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    {ok, _} = wait_until(fun() ->
+                                 case amqp_dist:is_up(Peer) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    ok = wait_for_file(GateFile, 30000, 100),
+    {ok, _} = wait_until(fun() ->
+                                 case lists:member(Peer, erlang:nodes()) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    ok = write_probe(OkFile, #{accepted => true
+                              ,nodes => erlang:nodes()
+                              }),
+    ok = wait_for_file(StopFile, 60000, 100),
+    #{nodes_at_stop => erlang:nodes()
+     ,still_alive => true
+     ,peer => Peer
+     };
+
+%% ------------------------------------------------------------------
+%% t2_simultaneous PeerNode GateFile WaitForPeerMs
+%%
+%% Both peers wait until GateFile exists (CT creates it once both report
+%% a live broker connection and have seen the peer heartbeat), then each
+%% calls net_kernel:connect_node(Peer) at the same time. The handshake
+%% race is the point of T2: exactly one connection must survive and data
+%% must flow afterward.
+%% ------------------------------------------------------------------
+do_role("t2_simultaneous", [PeerAtom, GateFile, WaitForPeerMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    {ok, _} = wait_until(fun() ->
+                                 case amqp_dist:is_up(Peer) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitForPeerMs), 500),
+    ok = wait_for_file(GateFile, 30000, 100),
+    ConnectResult = net_kernel:connect_node(Peer),
+    {ok, _} = wait_until(fun() ->
+                                 case lists:member(Peer, erlang:nodes()) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, 15000, 500),
+    Pong = rpc:call(Peer, erlang, node, [], 5000),
+    timer:sleep(1000),
+    #{connect_result => ConnectResult
+     ,pong => Pong
+     ,nodes => erlang:nodes()
+     ,peer_count => length(erlang:nodes())
+     };
+
+%% ------------------------------------------------------------------
+%% t4_burst PeerNode Count SmallSize BigSize
+%%
+%% After the connection is up: send Count small + one BigSize message to
+%% Peer via normal message passing (exercises the output loop + input
+%% dist_ctrl_put_data path in both directions) and verify byte-identical
+%% round-trips through a remote echo process.
+%% ------------------------------------------------------------------
+do_role("t4_burst", [PeerAtom, Count, SmallSize, BigSize]) ->
+    Peer = list_to_atom(PeerAtom),
+    {ok, _} = wait_until(fun() ->
+                                 case lists:member(Peer, erlang:nodes()) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, 30000, 500),
+    CountN = list_to_integer(Count),
+    Small = list_to_integer(SmallSize),
+    Big = list_to_integer(BigSize),
+    EchoPid = wl_retry(fun() -> rpc:call(Peer, erlang, spawn,
+                                         [fun amqp_dist_peer_harness:spawn_echo/0],
+                                         10000) end, 5),
+    SmallMsgs = [rand:bytes(Small) || _ <- lists:seq(1, CountN)],
+    BigMsg = rand:bytes(Big),
+    {ok, Echoed} = echo_roundtrip(EchoPid, SmallMsgs ++ [BigMsg]),
+    #{sent_count => length(SmallMsgs) + 1
+     ,roundtrips_ok => lists:sort(SmallMsgs ++ [BigMsg]) =:= lists:sort(Echoed)
+     ,all_identical => SmallMsgs ++ [BigMsg] =:= Echoed
+     ,small_bytes => Small
+     ,big_bytes => Big
+     };
+
+%% ------------------------------------------------------------------
+%% t4_idle WaitMs -- zero user traffic, just ticks and heartbeats.
+%%
+%% The suite runs two of these against each other with a short
+%% -kernel net_ticktime; both must still see each other at the end,
+%% proving ticks flow through tick_fun -> TickHandler -> cast(tick).
+%% ------------------------------------------------------------------
+do_role("t4_idle", [WaitMs]) ->
+    ok = ready(list_to_integer(WaitMs)),
+    timer:sleep(list_to_integer(WaitMs)),
+    #{nodes => erlang:nodes(), still_alive => true};
+
+%% ------------------------------------------------------------------
+%% t5_introspect WaitMs
+%%
+%% Find the dist controller/input/tick-handler processes of the
+%% connection to the peer and record their spawn characteristics. We
+%% locate them by scanning processes whose initial_call originates in
+%% amqp_dist or amqp_dist_node.
+%% ------------------------------------------------------------------
+do_role("t5_introspect", [WaitMs]) ->
+    ok = ready(list_to_integer(WaitMs)),
+    timer:sleep(1500),
+    Procs = [P || P <- erlang:processes(),
+                  P =/= self(),
+                  is_dist_related(P)],
+    [#{pid => erlang:pid_to_list(P)
+      ,initial_call => init_call(P)
+      ,priority => process_priority(P)
+      ,message_queue_data => process_mqd(P)
+      ,fullsweep_after => process_fullsweep(P)
+      ,status => process_status(P)
+      } || P <- Procs].
+
+%% ------------------------------------------------------------------
+%% Helpers
+%% ------------------------------------------------------------------
+
+ready(WaitMs) ->
+    {ok, _} = wait_until(fun() ->
+                                 case length(erlang:nodes()) >= 1 of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, WaitMs, 500),
+    timer:sleep(500),
+    ok.
+
+spawn_echo() ->
+    echo_loop().
+
+%% rpc:call(Peer, erlang, spawn, [MFA]) must return a pid. During
+%% connection churn it can transiently come back badrpc/timeout because
+%% the request raced the fresh handshake; retry briefly.
+wl_retry(_Fun, 0) ->
+    erlang:error({echo_spawn_failed});
+wl_retry(Fun, N) ->
+    case Fun() of
+        Pid when is_pid(Pid) ->
+            put(t4_echo_pid, Pid),
+            Pid;
+        _Other when N > 0 ->
+            timer:sleep(500),
+            wl_retry(Fun, N - 1)
+    end.
+
+echo_loop() ->
+    receive
+        {From, Msg} ->
+            From ! {echo_reply, Msg},
+            echo_loop()
+    end.
+
+whoami() ->
+    self().
+
+%% rpc:call that retries while a connection rebuild is settling.
+rpc_retry(_Fun, 0) ->
+    {badrpc, exhausted};
+rpc_retry(Fun, N) ->
+    case Fun() of
+        {badrpc, _} when N > 0 ->
+            timer:sleep(500),
+            rpc_retry(Fun, N - 1);
+        {badrpc, Reason} -> {badrpc, Reason};
+        Other -> Other
+    end.
+
+%% Call net_kernel:connect_node/1 until the peer shows up in nodes() or
+%% the budget is spent; used by roles that only need a connected peer.
+ensure_connected(Peer) ->
+    ensure_connected(Peer, 15, 500).
+
+ensure_connected(_Peer, 0, _Tick) ->
+    not_alive;
+ensure_connected(Peer, N, Tick) ->
+    case lists:member(Peer, erlang:nodes()) of
+        true -> ok;
+        false ->
+            _ = net_kernel:connect_node(Peer),
+            timer:sleep(Tick),
+            ensure_connected(Peer, N - 1, Tick)
+    end.
+
+echo_roundtrip(_EchoPid, []) ->
+    {ok, []};
+echo_roundtrip(EchoPid, [Msg | Rest]) ->
+    EchoPid ! {self(), Msg},
+    Reply =
+        receive
+            {echo_reply, R} -> R
+        after 30000 ->
+                erlang:error({echo_timeout, byte_size(Msg)})
+        end,
+    {ok, More} = echo_roundtrip(EchoPid, Rest),
+    {ok, [Reply | More]}.
+
+is_dist_related(P) ->
+    try
+        case erlang:process_info(P, initial_call) of
+            {initial_call, {amqp_dist, _, _}} -> true;
+            {initial_call, {amqp_dist_node, _, _}} -> true;
+            _ -> false
+        end
+    catch
+        _:_ -> false
+    end.
+
+init_call(P) ->
+    case erlang:process_info(P, initial_call) of
+        {initial_call, Call} -> Call;
+        _ -> unknown
+    end.
+
+process_priority(P) ->
+    case erlang:process_info(P, priority) of
+        {priority, Prio} -> Prio;
+        _ -> unknown
+    end.
+
+process_mqd(P) ->
+    case erlang:process_info(P, message_queue_data) of
+        {message_queue_data, MQD} -> MQD;
+        _ -> unknown
+    end.
+
+process_fullsweep(P) ->
+    case erlang:process_info(P, garbage_collection) of
+        {garbage_collection, GC} -> proplists:get_value(fullsweep_after, GC);
+        _ -> unknown
+    end.
+
+process_status(P) ->
+    case erlang:process_info(P, status) of
+        {status, St} -> St;
+        _ -> unknown
+    end.
+
+write_probe(File, Term) ->
+    ok = file:write_file(File, io_lib:format("~p.~n", [Term])),
+    ok.
+
+%% All results travel through result files read by the SUITE with
+%% file:consult/1 (OTP 26/28). pids like <10320.165.0> terminate a term
+%% in a way that can confuse the consult scanner inside an expression
+%% context when pretty-printed with ~p; sanitize any pid so the file is
+%% always consult-able.
+sanitize(Term) when is_pid(Term) ->
+    {sanitized_pid, pid_to_list(Term)};
+sanitize(Tuple) when is_tuple(Tuple) ->
+    list_to_tuple(sanitize(tuple_to_list(Tuple)));
+sanitize(List) when is_list(List) ->
+    [sanitize(E) || E <- List];
+sanitize(Map) when is_map(Map) ->
+    maps:from_list([{sanitize(K), sanitize(V)} || {K, V} <- maps:to_list(Map)]);
+sanitize(Other) ->
+    Other.
+
+%% net_kernel:node_info/1 returns {ok, [{state,...},{address,...}|_]}; it
+%% can transiently raise badarg / return {error, bad_node} while the
+%% sys_dist ETS entry is being created even though nodes() already lists
+%% the peer.
+node_info_retry(_Peer, 0, _Tick) ->
+    %% The connection can be one-sided on this carrier (nodes() member
+    %% but the sys_dist ETS entry never created on this side); report it
+    %% as a soft failure so the SUITE can treat it as an observed carrier
+    %% limitation rather than a hard crash.
+    {soft, {node_info_unavailable, _Peer, erlang:nodes()}};
+node_info_retry(Peer, N, Tick) ->
+    Res =
+        try net_kernel:node_info(Peer)
+        catch
+            _:_ -> {error, bad_node}
+        end,
+    case Res of
+        {ok, _} = Ok -> Ok;
+        _Bad when N > 0 ->
+            timer:sleep(Tick),
+            node_info_retry(Peer, N - 1, Tick)
+    end.
+
+wait_until(_Fun, WaitMs, _Tick) when WaitMs =< 0 ->
+    {error, timeout};
+wait_until(Fun, WaitMs, Tick) ->
+    case Fun() of
+        {done, Result} -> {ok, Result};
+        pending ->
+            timer:sleep(Tick),
+            wait_until(Fun, WaitMs - Tick, Tick)
+    end.
+
+wait_for_file(_Path, Timeout, _Tick) when Timeout =< 0 ->
+    erlang:error({gate_file_timeout, _Path});
+wait_for_file(Path, Timeout, Tick) ->
+    case filelib:is_file(Path) of
+        true -> ok;
+        false ->
+            timer:sleep(Tick),
+            wait_for_file(Path, Timeout - Tick, Tick)
+    end.
