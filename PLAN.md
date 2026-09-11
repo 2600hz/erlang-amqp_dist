@@ -7,18 +7,24 @@ Status: DRAFT (from code review of `amqp_dist`, `amqp_dist_node`, `amqp_dist_acc
 Progress: **Phase 0 (regression tests) is complete** (commit `556aafe`, branch
 `preso2026`) — all of T1–T7 incl. the T1 cross-version case are landed and green on
 OTP 26.2.5 / 27.3.4.15 / 28.5.0.4. See "Phase 0 status" below for per-test marks and
-harness findings; the remaining open items in the doc are the **C/M/m fixes** (next:
-C1 — acceptor `best_node`/`expire`).
+harness findings; the remaining open items in the doc are the **C/M/m fixes**.
 
 **Phase 1 — C1 is complete and green on OTP 26/27/28** (acceptor `best_node`
 crash-proofing + acceptor self-healing + `is_up` liveness consistency; EUnit 24/24,
 CT 12/12 incl. new `t6_expiry`/`t6_selfheal`). See the C1 section and "Phase 1 status"
-below for the fix approach, the OTP-expert grounding, and the test plan. One stale
-claim in the original C1 write-up was corrected while working it (see C1: `expire_node`
-already drops empty-`uris` nodes on this code; the crash is defense-in-depth, the
-permanent outage is the un-supervised acceptor). Next C/M/m fix after C1: **C3** (acceptor
-`maybe_connect` sign/unit bug — the reconnect path) or **C2** (decode before auth). C1
-left `connect_result`-to-dead-peer == `true` open (stale controller is C4).
+below for the fix approach, the OTP-expert grounding, and the test plan.
+
+**Phase 2 — C3 is complete and green on OTP 26/27/28** (acceptor `maybe_connect`
+sign/unit/typo fixes: `Elapsed = Now - ConnectedAt`, all-µs bookkeeping, the
+`min_downptime_on_reconnect_sec` dead-macro fix, and a partial-URI-history crash that
+was silently killing node-map updates; EUnit 35/35, CT 13/13 incl. new `t7_reconnect`
+peer-dies-and-restarts case). See the C3 section and "Phase 2 status" below. Next fix:
+**C2** (unsafe decode before auth) — the remaining open **C**; M1/M2/m3 are the
+closest C-adjacent follow-ups (m3 is on the same node data path as C2).
+
+C1 left `connect_result`-to-dead-peer == `true` open (stale controller is C4); the C3
+fix makes the *discovery/reconnect* path live again (verified by `t7_reconnect`), but
+the `t6_expiry` "connect returns false" half is still deferred to C4.
 
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
@@ -38,7 +44,7 @@ Legend:
 |----|-----|------|------------------|
 | C1 | C | acceptor `best_node` + `expire` | `hd([])` crash on expired node kills the acceptor and everything on it; `is_up` never goes false |
 | C2 | C | data plane decode | `binary_to_term`/`binary_to_atom` on broker payloads before any cookie/auth check → VM-wide DoS, fake nodes |
-| C3 | C | acceptor `maybe_connect` | sign inversion + ms/µs mix makes auto-reconnect after disconnect never fire |
+| C3 | C | acceptor `maybe_connect` | sign inversion + ms/µs mix makes auto-reconnect after disconnect never fire — **fixed (Phase 2, commit `33ecb99`), green 26/27/28** |
 | C4 | C | node channel recovery | dead per-node channel/queue (basic.cancel / channel DOWN) → dangling connection, no re-creation |
 | M1 | M | dist_util `f_send` contract | send path can return non-`ok`/`{error,_}` values → `case_clause` mid-handshake |
 | M2 | M | send framing | `list_to_binary(Packet)` is only accidentally safe; f_send may be given a bare binary |
@@ -210,6 +216,10 @@ Caveats / things to validate:
 
 ## C3 — `maybe_connect/3` auto-reconnect never fires (sign + unit bug)
 
+> **Phase 2 status: fixed.** The reconnect path is live again; see "C3 fix approach
+> (Phase 2)" and "Phase 2 status" below. The write-up above (where the bug lives, why
+> it matters) stays as history; the fix approach section supersedes the open caveats.
+
 Where to look:
 
 - `src/amqp_dist_acceptor.erl`
@@ -242,6 +252,82 @@ Caveats / things to validate:
   design (staggered reconnect after total broker outage).
 - Validation: simulate a disconnect/reconnect cycle and observe `maybe_connect` firing;
   unit-test the arithmetic with controlled timestamps.
+
+### C3 fix approach (Phase 2)
+
+1. **Fix the sign** — elapsed time is `Now - ConnectedAt` (for same-unit monotonic
+   values this is always ≥ 0, per the OTP `monotonic_time` guarantee of
+   non-decreasing time; see Phase 2 OTP-expert grounding below). The old
+   `ConnectedAt - Now` was permanently negative, so `ElapsedInSeconds >
+   ?min_uptime_on_reconnect` could never be true and the throttled branch was dead
+   code — auto-reconnect after a broker outage relied only on the unconditional
+   first-discovery path.
+2. **One unit everywhere** — `update_uri_downtime/1`'s first clause recorded
+   `connected_at` in milliseconds while `update_uri_uptime/1` used microseconds
+   (1000× corruption per reconnect cycle, poisoning `last_downtime` as well). All
+   per-URI bookkeeping is now `erlang:monotonic_time(microsecond)`.
+3. **Pure gate helper** — extract the throttle formula into
+   `reconnect_eligible/6` (TEST-gated export so the EUnit suite pins it): given a
+   full history map and the four backoff bounds plus elapsed seconds, it converts
+   both clock and history values to whole seconds first (so the float factor
+   comparisons are exact) and applies the original formula. The fallback clause
+   returns `true` (never throttle) so fresh/partial histories keep the
+   first-discovery auto-connect path.
+4. **Dead-macro fix** — `?min_downtime_on_reconnect` referenced a non-existent
+   parameter `min_downptime_on_reconnect_sec` (note the typo), so the downtime
+   minimum was always `undefined`. Now reads `min_downtime_on_reconnect_sec`
+   (see m7 for the broader `.app.src`/default agreement work).
+5. **Partial-history crash** — after the first broker connect, `update_uri_downtime/1`'s
+   second clause leaves a bare `#{connected_at => ...}` in the per-URI history; the old
+   `maybe_connect` history clause pattern-matched `#{last_uptime := _,
+   last_downtime := _, connected_at := _}`, so a discovery heartbeat for a peer on a
+   freshly-started URI crashed with `function_clause` inside the hand-written
+   `try/catch` — the node map was silently not updated and `is_up` stayed false (the
+   C4-side half of C3). `maybe_connect/4` now routes any map without a complete
+   history to the `#{}` fall-through clause.
+6. **Tests** — EUnit: `reconnect_eligible/6` gate matrix (elapsed below min, factor
+   saturation, max-caps, empty/partial history) + `maybe_connect/4` no-crash/never-
+   throws guards (35 total). CT: `t7_reconnect` — observer peers with a friend,
+   records `is_up` before/after the friend halts (expiry, C1), the suite restarts the
+   friend with the same name, and asserts the observer re-discovers it (`is_up` true
+   again, acceptor alive, reconnect path live).
+7. **Validation** — EUnit 35/35 and CT 13/13 on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4.
+   Pre-fix code fails the new EUnit cases (11/35) and the `t7_reconnect` scenario,
+   confirming the regression is pinned.
+
+### Phase 2 status (C3)
+
+| Item | Status |
+|------|--------|
+| `maybe_connect` elapsed-time sign (`Now - ConnectedAt`) | ✅ done |
+| All-µs per-URI bookkeeping (`update_uri_downtime`/`update_uri_uptime`) | ✅ done |
+| `reconnect_eligible/6` pure gate + TEST export | ✅ done |
+| `min_downptime_on_reconnect_sec` dead-macro typo | ✅ done |
+| Partial-`#{connected_at}`-history crash (C4-side half) | ✅ done |
+| EUnit: `reconnect_eligible` gate matrix + `maybe_connect` guards (35 total) | ✅ done |
+| CT: `t7_reconnect` (same-name peer restart re-discovered) | ✅ done |
+| Full matrix green (26/27/28, EUnit 35/35 + CT 13/13) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5/27.3.4.15/28.5.0.4 sources + docs):
+`erlang:monotonic_time/1` is guaranteed non-decreasing (not strictly; consecutive
+calls may repeat) and may stall on OS suspend, so `Now - ConnectedAt` for a single-VM
+per-URI history is always ≥ 0 (26.2.5 `erts/doc/src/erlang.xml`; 27/28
+`erts-*/src/erlang.erl` `monotonic_time/0` doc); `system_time` is explicitly *not*
+monotonic ("is not a monotonically increasing time in the general case") — intervals
+belong on `monotonic_time`, while cross-node `node_started_at`/latency comparisons
+correctly stay on wall clock (they compare values exchanged between VMs, which
+monotonic time forbids — the unspecified per-VM base point differs);
+`convert_time_unit/3` floors and is the doc-prescribed conversion for final elapsed
+durations, but staying in µs and `div`-ing by 1e6 once is arithmetically identical and
+avoids per-sample precision loss (collect at one unit, convert the final difference).
+OTP has **no built-in reconnect backoff**: net_kernel reconnection is demand-driven
+(`connect_node/1`, ERTS `auto_connect` gated by `dist_auto_connect`) — on a dead
+established peer `con_loop` exits, `net_kernel` `dist_ctrlr_exit`/`conn_own_exit` →
+`up_nodedown`/`delete_connection` removes it from `sys_dist`/`nodes()` immediately and
+does not retry (`dist_util.erl` `con_loop`, `net_kernel.erl` `up_nodedown`); the
+`alt_dist.md` guide confirms the carrier owns connection management. So the acceptor's
+per-URI uptime/downtime throttle is the only reconnect policy this carrier has, and it
+now actually gates.
 
 ---
 
