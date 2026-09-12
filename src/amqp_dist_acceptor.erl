@@ -200,6 +200,15 @@ handle_info({#'basic.deliver'{}
     {noreply, State};
 
 %% @private
+%% C2 (PLAN.md): the accept side sits before any dist-cookie challenge --
+%% discovery heartbeats, connect frames, and heartbeats are published by
+%% ANY AMQP client with access to the broker/vhost. These two handlers
+%% consumed untrusted correlation_id/node_id binaries with binary_to_atom
+%% (an unbounded atom-creation sink: atom-table exhaustion is a FATAL VM
+%% crash on OTP, not system_limit) and decoded broker payloads with
+%% unsafe binary_to_term. Both are now gated: node names via
+%% safe_node_name/1 (existing-atom-first + shape/length validation),
+%% payloads via decode_frame/1 (`safe` + max_payload_size cap).
 handle_info({#'basic.deliver'{consumer_tag = ConsumerTag
                              ,exchange = <<"amq.headers">>
                              }
@@ -214,7 +223,7 @@ handle_info({#'basic.deliver'{consumer_tag = ConsumerTag
     try
         {<<"node.start">>, _, RemoteStarted} = lists:keyfind(<<"node.start">>, 1, Headers),
         #{consumer_tags := #{ConsumerTag := Uri}} = State,
-        Node = binary_to_atom(Id, utf8),
+        Node = safe_node_name(Id),
         Received = os:system_time(microsecond),
         Latency = Received - Published,
         NodeData = maps:get(Node, Nodes, #{}),
@@ -227,6 +236,9 @@ handle_info({#'basic.deliver'{consumer_tag = ConsumerTag
         maybe_connect(UriTime, Node, RemoteStarted, LocalStarted),
         {noreply, State#{nodes => Nodes#{Node => NodeData#{uris => NodeUris#{Uri => Data}, node_started_at => RemoteStarted}}}}
     catch
+        error:badarg ->
+            ?LOG_WARNING("dropping discovery heartbeat with invalid node name ~p", [Id]),
+            {noreply, State};
         _E:_R -> {noreply, State}
     end;
 
@@ -249,11 +261,22 @@ handle_info({#'basic.deliver'{consumer_tag = ConsumerTag
                                    }
                           }
          } = State,
-        Node = binary_to_atom(NodeId, utf8),
-        {amqp_dist, connect} = decode(Payload),
-        Acceptor ! {connection, Label, Node, Connection, RemoteQueue},
-        {noreply, State}
+        Node = safe_node_name(NodeId),
+        case decode_frame(Payload) of
+            {ok, {amqp_dist, connect}} ->
+                Acceptor ! {connection, Label, Node, Connection, RemoteQueue},
+                {noreply, State};
+            {ok, _Other} ->
+                ?LOG_WARNING("dropping non-connect frame from ~s (~p)", [Node, _Other]),
+                {noreply, State};
+            badarg ->
+                ?LOG_WARNING("dropping malformed connect frame from ~s", [Node]),
+                {noreply, State}
+        end
     catch
+        error:badarg ->
+            ?LOG_WARNING("dropping connect frame with invalid node name ~p", [NodeId]),
+            {noreply, State};
         _E:_R -> {noreply, State}
     end;
 
@@ -657,10 +680,32 @@ close_channel(Broker = #{connection := Connection
 close_channel(Broker) ->
     maps:without([channel], Broker).
 
--spec decode(kz_term:api_binary()) -> term().
-decode('undefined') -> 'undefined';
-decode(Bin) ->
-    binary_to_term(base64:decode(Bin)).
+%% C2: envelope decoder used by the discovery/connect handlers. Bounded
+%% decode (`max_payload_size` cap) with the OTP `safe` option: no atoms,
+%% funs, refs, or export entries are ever created from a pre-auth broker
+%% payload. Returns {ok, Term} or badarg (callers drop/malformed-log the
+%% frame).
+-spec decode_frame(binary()) -> {ok, term()} | badarg.
+decode_frame(Payload) ->
+    decode_frame(Payload, max_payload_size()).
+
+decode_frame(Payload, Max)
+  when byte_size(Payload) > Max ->
+    badarg;
+decode_frame(Payload, _Max) ->
+    try binary_to_term(base64:decode(Payload), [safe]) of
+        Term -> {ok, Term}
+    catch
+        error:badarg -> badarg
+    end.
+
+%% C2: operator-tunable maximum decoded payload size (bytes) to decode
+%% from a pre-auth AMQP delivery; default 64 MiB. Broker frame_max is a
+%% per-frame limit, NOT a message-size bound (bodies are reassembled
+%% across frames), so the carrier enforces its own cap.
+-spec max_payload_size() -> pos_integer().
+max_payload_size() ->
+    application:get_env(amqp_dist, max_payload_size, ?AMQP_DIST_MAX_PAYLOAD_DEFAULT).
 
 publish(#{heartbeat := false}) -> 'ok';
 publish(#{state := error}) ->
@@ -881,3 +926,10 @@ default_value(_) -> undefined.
 
 set_parameter(Param, Value) ->
     application:set_env(amqp_dist, Param, Value).
+
+%% C2: guarded node-name interning shared with amqp_dist_node. All
+%% pre-auth names go through here; see amqp_dist_node:safe_node_name/1
+%% for the KDoc.
+-spec safe_node_name(binary()) -> atom().
+safe_node_name(Name) ->
+    amqp_dist_node:safe_node_name(Name).

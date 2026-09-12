@@ -15,4 +15,12 @@
 -define(AMQP_DIST_SEND_MODE_DEFAULT, async).
 
 -define(AMQP_DIST_HRL, true).
+
+%% C2 (PLAN.md): decode boundary. `binary_to_term(Term, [safe])` still
+%% allocates proportional to the decoded payload (it only forbids atom/
+%% fun/ref/export-entry *creation*), and broker frame_max is a per-frame
+%% AMQP limit, NOT a message-size bound (bodies are reassembled across
+%% frames). So the carrier enforces its own maximum decoded-payload size;
+%% `max_payload_size` env overrides (default 64 MiB).
+-define(AMQP_DIST_MAX_PAYLOAD_DEFAULT, 67108864).
 -endif.

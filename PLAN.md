@@ -18,13 +18,18 @@ below for the fix approach, the OTP-expert grounding, and the test plan.
 sign/unit/typo fixes: `Elapsed = Now - ConnectedAt`, all-µs bookkeeping, the
 `min_downptime_on_reconnect_sec` dead-macro fix, and a partial-URI-history crash that
 was silently killing node-map updates; EUnit 35/35, CT 13/13 incl. new `t7_reconnect`
-peer-dies-and-restarts case). See the C3 section and "Phase 2 status" below. Next fix:
-**C2** (unsafe decode before auth) — the remaining open **C**; M1/M2/m3 are the
-closest C-adjacent follow-ups (m3 is on the same node data path as C2).
+peer-dies-and-restarts case). See the C3 section and "Phase 2 status" below.
 
-C1 left `connect_result`-to-dead-peer == `true` open (stale controller is C4); the C3
-fix makes the *discovery/reconnect* path live again (verified by `t7_reconnect`), but
-the `t6_expiry` "connect returns false" half is still deferred to C4.
+**Phase 3 — C2 is complete and green on OTP 26/27/28** (all pre-auth decode is now
+`binary_to_term(..., [safe])` with a `max_payload_size` cap; the acceptor's discovery/
+connect node names go through a validated, existing-atom-first `safe_node_name/1` that
+can never create an unbounded atom sink; malformed pre-auth frames fail closed. EUnit
+48/48, CT 14/14 incl. new `t8_security` hostile-frame case). See the C2 section,
+"C2 fix approach (Phase 3)" and "Phase 3 status" below.
+
+Next fix: **C4** (dead per-node AMQP channel/queue recovery — the remaining open **C**);
+M1/M2/M3 are the closest C-adjacent follow-ups (m3 is on the same node data path as C2;
+M2/M3 are partially hardened by the C2 data-plane decode).
 
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
@@ -42,8 +47,8 @@ Legend:
 
 | ID | Sev | Area | One-line problem |
 |----|-----|------|------------------|
-| C1 | C | acceptor `best_node` + `expire` | `hd([])` crash on expired node kills the acceptor and everything on it; `is_up` never goes false |
-| C2 | C | data plane decode | `binary_to_term`/`binary_to_atom` on broker payloads before any cookie/auth check → VM-wide DoS, fake nodes |
+| C1 | C | acceptor `best_node` + `expire` | `hd([])` crash on expired node kills the acceptor and everything on it; `is_up` never goes false — **fixed (Phase 1, commit `4ccc302`), green 26/27/28** |
+| C2 | C | data plane decode | `binary_to_term`/`binary_to_atom` on broker payloads before any cookie/auth check → VM-wide DoS, fake nodes — **fixed (Phase 3), green 26/27/28** |
 | C3 | C | acceptor `maybe_connect` | sign inversion + ms/µs mix makes auto-reconnect after disconnect never fire — **fixed (Phase 2, commit `33ecb99`), green 26/27/28** |
 | C4 | C | node channel recovery | dead per-node channel/queue (basic.cancel / channel DOWN) → dangling connection, no re-creation |
 | M1 | M | dist_util `f_send` contract | send path can return non-`ok`/`{error,_}` values → `case_clause` mid-handshake |
@@ -171,6 +176,12 @@ guarantee pinned by the test is "clean boolean, acceptor alive, is_up/select fal
 
 ## C2 — Unsafe decoding of broker payloads before any authentication
 
+> **Phase 3 status: fixed.** All pre-auth decode goes through the OTP-`safe`
+> boundary, node names through a validated existing-atom-first interner, and
+> malformed frames fail closed. The write-up above (where the problem lives, why
+> it matters) stays as history; "C2 fix approach (Phase 3)" and "Phase 3 status"
+> below supersede the open caveats.
+
 Where to look:
 
 - `src/amqp_dist_node.erl`
@@ -211,6 +222,91 @@ Caveats / things to validate:
 - Any requirement to bound payload size before decode (memory DoS via oversized frame)?
 - Validation: fuzz/deliver malformed payloads to the consume path; attempt
   atom-bombing.
+
+### C2 fix approach (Phase 3)
+
+1. **One decode boundary, fail closed.** Replaced every pre-auth decode with
+   `decode_frame/1` (both `amqp_dist_node.erl` and `amqp_dist_acceptor.erl`):
+   `binary_to_term(base64:decode(Payload), [safe])` — the OTP `safe` option forbids
+   atom/fun/ref/export-entry *creation* (atom-table exhaustion is a **fatal VM
+   crash**, `index.c` `erts_exit`, not `system_limit`) — plus a `max_payload_size`
+   cap (env-tunable, default 64 MiB) enforced *before* any decode work (broker
+   `frame_max` is per-frame, not per-message; the carrier must cap message size
+   itself). Returns `{ok, Term} | badarg`; `badarg`/non-shape results are dropped
+   and the connection torn down (`decode_fail/2` → `{stop, normal, State}`), so a
+   malformed pre-auth frame cannot crash the acceptor (which is un-supervised, C1)
+   and cannot poison dist_util's framing (M3).
+2. **Validated, existing-atom-first node-name interning.** The acceptor's two
+   pre-auth sinks — discovery heartbeat `correlation_id` and the `{amqp_dist,
+   connect}` `correlation_id`, both consumed with `binary_to_atom/2` → unbounded
+   atom creation — now go through `safe_node_name/1,2`
+   (`amqp_dist_node`, TEST-exported; the acceptor delegates). Semantics:
+   `binary_to_existing_atom` first (the controlled-mesh common case: restarting
+   peers reuse already-interned names), and only on `badarg` validate shape/length
+   (one `@`, name-head/host charset mirroring `dist_util:is_name_ok/2` and
+   `net_kernel:valid_name_head/1`, cap `?AMQP_DIST_MAX_NODE_NAME` = 600) before
+   `binary_to_atom`. Anything else raises `badarg` → the frame is dropped with a
+   warning (logged), the acceptor survives.
+3. **All three node deliver phases gated.** (a) `init`: the connect-confirmation
+   must decode to exactly `{amqp_dist, confirmed}` (previously a naked
+   pattern match on the unsafe decode could crash the gen_server). (b) `handshake`:
+   only binary/list chunks are queued (M3 load-bearing shape preserved; anything
+   else fails closed). (c) `connected`: `keep_alive` no-ops, bare binary forwards to
+   the receiver, list-shaped stale handshake bursts are tolerated (late
+   handshake-frame deliveries on a connected channel are real in this carrier —
+   found while running the suite: a remote can publish several frames in a burst
+   before the input handler registers), and any other term is dropped + torn down.
+4. **Module-level cleanup.** Removed the acceptor's duplicate unsafe `decode/1`
+   (`decode_frame/1` replaces it). Added `max_payload_size` to the `.app.src` env
+   and `default_value/1` so `parameter/1` agrees everywhere (m7-adjacent; the
+   `CONNECTION_TIMEOUT` unused-macro note in m7 still stands).
+5. **Tests.** EUnit (48 total, was 35): `decode_frame/1` transparency for
+   legitimate shapes (handshake iolists, data binaries, control atoms);
+   ATOM_EXT atom-bomb rejection (`badarg` + atom NOT interned); size-cap before
+   decode; bad-base64 → clean `badarg`; `safe_node_name/1,2` existing-atom fast
+   path, shape-valid interning, rejections (no `@`, empty, spaces, 2×`@`, over
+   cap), cap boundary. CT (14 total, was 13): `t8_security` — an observer peer
+   reports its acceptor live; the suite starts an attacker *peer* (raw AMQP
+   conn, from the position of any unauthenticated broker client) that publishes
+   evil discovery heartbeats (shape-invalid names), an ATOM_EXT atom-bomb body,
+   and a forged connect to the headers exchange; the observer then asserts its
+   acceptor is still alive and that the hostile names were NOT interned.
+6. **Validation** — EUnit 48/48 and CT 14/14 on OTP 26.2.5 / 27.3.4.15 /
+   28.5.0.4. Pre-fix code: the atom-bomb EUnit case fails (decode succeeds +
+   atom created) and the t8 targets crash/intern.
+
+OTP-expert grounding used by this phase (26.2.5/27.3.4.15/28.5.0.4 sources,
+verified empirically on all three installed runtimes): `binary_to_term(_, [safe])`
+is a pure lookup for atoms (`dec_atom_common`/`erts_atom_get`), `badarg` for a
+never-interned atom, no atom is ever created; it still allocates proportional to
+input size (32 MiB binary and 100k-deep nested list both decode under `[safe]` un-
+capped) → hence the explicit size cap; it does not gate `NEW_FUN_EXT` (fun-entry
+growth for modules whose atom exists) → documented residual; atom exhaustion is a
+fatal `erts_exit` (`index.c` `index_put_entry`, empirically `erl +t 200000` +
+`list_to_atom` loop → `no more index entries in atom_tab` + crash dump), never
+reclaimed; `binary_to_existing_atom` is lookup-only; `base64:decode` raises
+`badarg` on garbage and creates no atoms; the standard inet_tcp_dist flow creates
+the remote node atom from wire data inside `dist_util:handshake_other_started`
+(26.2.5 `:186-214`, `recv_name_new` `list_to_atom`) — *after* the carrier boundary
+and *accepting-side only*; amqp_dist's carrier-level pre-auth decode is a deviation
+from the reference alt_dist carriers (which pass bytes verbatim), so the safe
+boundary belongs at the carrier. No pre-auth atom is ever *required* to be created
+by a legimate frame: handshake frames are iolists of ints/binaries, the data plane
+is a binary, control atoms are module literals already interned.
+
+### Phase 3 status (C2)
+
+| Item | Status |
+|------|--------|
+| `decode_frame/1` (`safe` + size cap) in node + acceptor | ✅ done |
+| All three node deliver phases gated (init/handshake/connected) | ✅ done |
+| `safe_node_name/1,2` (existing-first + shape/length validation) | ✅ done |
+| Acceptor discovery/connect frame handling via `safe_node_name` + `decode_frame` | ✅ done |
+| Acceptor unsafe `decode/1` removed | ✅ done |
+| `max_payload_size` in `.app.src` env + `default_value/1` | ✅ done |
+| EUnit: decode transparency/bomb/cap/base64 + `safe_node_name` matrix (48 total) | ✅ done |
+| CT: `t8_security` (hostile frames do not crash acceptor / intern names) | ✅ done |
+| Full matrix green (26/27/28, EUnit 48/48 + CT 14/14) | ✅ done |
 
 ---
 

@@ -26,16 +26,25 @@
         ,receiver/2
         ,handshake_complete/2
         ,pre_nodeup/1, post_nodeup/1
+        ,encode/1
+        ,decode/1
+        ,decode_frame/1
+        ,max_payload_size/0
+        ,safe_node_name/1
         ]).
 
 -ifdef(TEST).
--export([encode/1
-        ,decode/1
+-export([decode_frame/2
+        ,safe_node_name/2
         ,send_pending/2
         ]).
 -endif.
 
 -define(PHASE_CHECK_INTERVAL, 20000).
+%% C2: max length of a node name accepted from an untrusted wire frame
+%% (atom size limit is 255 chars; allow one full node name, not a
+%% fabricated 2000-char name).
+-define(AMQP_DIST_MAX_NODE_NAME, 600).
 
 %% Shared ETS table for per-link byte counters. `stats/1' reads directly
 %% from this table — never enters the gen_server message queue — so probes
@@ -228,8 +237,12 @@ handle_info({#'basic.deliver'{}
                       ,caller := Pid
                       }) ->
     gen_server:reply(Pid, {ok, self()}),
-    {amqp_dist, confirmed} = decode(Payload),
-    {noreply, set_phase(State#{remote_queue => Queue}, handshake)};
+    case decode_frame(Payload) of
+        {ok, {amqp_dist, confirmed}} ->
+            {noreply, set_phase(State#{remote_queue => Queue}, handshake)};
+        _Bad ->
+            decode_fail(connect_confirmation, State)
+    end;
 
 handle_info({#'basic.deliver'{}
             ,#amqp_msg{props = #'P_basic'{reply_to = Queue}
@@ -240,9 +253,13 @@ handle_info({#'basic.deliver'{}
                       ,remote_queue := Queue
                       ,data := QData
                       }) ->
-    Data = decode(Payload),
     bump_stat(?POS_RECV, byte_size(Payload)),
-    {noreply, State#{data => queue:in(Data, QData)}};
+    case decode_frame(Payload) of
+        {ok, Data} when is_binary(Data); is_list(Data) ->
+            {noreply, State#{data => queue:in(Data, QData)}};
+        _Bad ->
+            decode_fail(handshake_frame, State)
+    end;
 
 handle_info({#'basic.deliver'{}
             ,#amqp_msg{props = #'P_basic'{reply_to = Queue}
@@ -253,11 +270,28 @@ handle_info({#'basic.deliver'{}
                       ,remote_queue := Queue
                       ,receiver := Receiver
                       }) ->
-    case decode(Payload) of
-        keep_alive -> ok;
-        Data -> Receiver ! {data, self(), Data}
-    end,
     bump_stat(?POS_RECV, byte_size(Payload)),
+    case decode_frame(Payload) of
+        {ok, keep_alive} -> ok;
+        {ok, Data} when is_binary(Data) ->
+            Receiver ! {data, self(), Data};
+        {ok, Data} when is_list(Data) ->
+            %% Connected-phase firehose: the remote may publish several
+            %% handshake phases' worth of frames to our queue in a burst
+            %% (channel/queue settle + our input handler registration is
+            %% asynchronous). A list-shaped chunk on a *connected* node
+            %% is a stale handshake delivery. dist_util is strict that a
+            %% received chunk is exactly one whole handshake message; we
+            %% accept the chunk as frames (it is a list of ints/bins),
+            %% deliver it, and let the peer's next frame re-sync.
+            Receiver ! {data, self(), Data};
+        {ok, Bad} ->
+            ?LOG_WARNING("connected node ~s got non-data term ~P (payload ~p bytes)",
+                         [maps:get(node, State, unknown), Bad, 6, byte_size(Payload)]),
+            decode_fail(data_frame, State);
+        badarg ->
+            decode_fail(data_frame, State)
+    end,
     {noreply, State};
 
 handle_info({'DOWN', ControllerRef, process, Controller, _Info}
@@ -329,9 +363,123 @@ code_change(_OldVsn, State, _Extra) ->
 encode(Term) ->
     base64:encode(term_to_binary(Term)).
 
+%% C2 (PLAN.md): the only decode boundary for untrusted broker payloads.
+%% `safe` forbids atom/fun/ref/export-entry CREATION (i.e. the atom-table
+%% exhaustion that used to be a fatal VM crash), but it does not bound
+%% allocation share of the decoded size, so we also reject envelopes
+%% whose decoded payload exceeds max_payload_size() (the broker's
+%% frame_max is per-frame, not per-message -- bodies are reassembled
+%% across frames, so the carrier must cap message size itself).
+%%
+%% Pre-auth AMQP deliveries are decoded with this function on every
+%% phase (init/handshake/connected). Legitimate frames need no new
+%% atom: dist_util handshake frames are iolists of ints/binaries, the
+%% data plane is a bare binary (from term_to_binary-wrap ->
+%% existing_term binary), and the control atoms {amqp_dist,connect}/
+%% {amqp_dist,confirmed}/keep_alive are module literals already interned
+%% when the beam is loaded. Anything that would create an atom (or that
+%% exceeds the payload cap) raises badarg, which callers treat as
+%% "drop frame / tear the connection down" -- see decode_fail/2 and the
+%% basic.deliver handlers.
 -spec decode(binary()) -> term().
 decode(Bin) ->
-    binary_to_term(base64:decode(Bin)).
+    binary_to_term(base64:decode(Bin), [safe]).
+
+%% C2: envelope decoder used by the basic.deliver handlers. Bounded
+%% decode (`max_payload_size` cap) with the OTP `safe` option: no atoms,
+%% funs, refs, or export entries are ever created from a pre-auth broker
+%% payload. Returns {ok, Term} or _Bad; _Bad is treated by the deliver
+%% handlers as "drop frame / tear the connection down" (decode_fail/2)
+%% -- mirroring dist_util's fail-closed handling of malformed frames.
+-spec decode_frame(binary()) -> {ok, term()} | badarg.
+decode_frame(Payload) ->
+    decode_frame(Payload, max_payload_size()).
+
+decode_frame(Payload, Max)
+  when byte_size(Payload) > Max ->
+    badarg;
+decode_frame(Payload, _Max) ->
+    try binary_to_term(base64:decode(Payload), [safe]) of
+        Term -> {ok, Term}
+    catch
+        error:badarg -> badarg
+    end.
+
+%% C2: operator-tunable maximum decoded payload size (bytes) to decode
+%% from a pre-auth AMQP delivery; default 64 MiB. Broker frame_max is a
+%% per-frame limit, NOT a message-size bound (bodies are reassembled
+%% across frames), so the carrier enforces its own cap.
+-spec max_payload_size() -> pos_integer().
+max_payload_size() ->
+    application:get_env(amqp_dist, max_payload_size, ?AMQP_DIST_MAX_PAYLOAD_DEFAULT).
+
+%% C2: a malformed/suspicious pre-auth frame has been seen on this
+%% node's channel. Fail closed: log it, then stop the node. The dist
+%% controller is linked to us, so dist_util's ?shutdown path runs and
+%% net_kernel tears the connection down (matching the fail-closed
+%% discipline of a bad frame on a socket carrier).
+decode_fail(What, #{action := Action, node := Node} = State) ->
+    ?LOG_WARNING("dropping malformed pre-auth ~p frame for node ~s "
+                 "(action ~s); tearing connection down [phase=~p]", [What, Node, Action, maps:get(phase, State, unknown)]),
+    {stop, normal, State}.
+
+%% C2: guarded node-name interning.
+%%
+%% This node gen_server's peer node name comes from the connect flow:
+%% in `accept` action it is read by the *acceptor* from the untrusted
+%% {amqp_dist, connect} frame (safe_node_name/1 there) and passed in via
+%% start/5; in `connect` action it is the operator-supplied argument to
+%% net_kernel:connect_node/1 (an atom the operator already created), so
+%% no interning happens here. We still keep the existing-atom fast path
+%% and a shape/length guard for defense in depth.
+-spec safe_node_name(binary()) -> atom().
+safe_node_name(Name) ->
+    safe_node_name(Name, ?AMQP_DIST_MAX_NODE_NAME).
+
+%% C2: shape-validated, length-capped interning of an untrusted node
+%% name. Existing atoms win (binary_to_existing_atom) -- this is the
+%% dominant case for a controlled mesh (restarting peers reuse already
+%% interned names). Only when the atom is not yet interned do we
+%% validate shape (name head / host charset, exactly one '@') and cap
+%% the length before binary_to_atom, mirroring dist_util:is_name_ok/2
+%% and net_kernel:valid_name_head/1 (see PLAN C2 OTP-expert grounding).
+%% Any name failing validation raises badarg (callers drop the frame).
+-spec safe_node_name(binary(), pos_integer()) -> atom().
+safe_node_name(Name, MaxLen) when is_binary(Name), byte_size(Name) > 0 ->
+    try binary_to_existing_atom(Name, utf8) of
+        Atom -> Atom
+    catch
+        error:badarg ->
+            case node_name_shape_valid(Name, MaxLen) of
+                true -> binary_to_atom(Name, utf8);
+                false -> erlang:error(badarg)
+            end
+    end;
+safe_node_name(_Other, _MaxLen) ->
+    erlang:error(badarg).
+
+node_name_shape_valid(Name, MaxLen) ->
+    case binary:split(Name, <<"@">>) of
+        [Head, Host] ->
+            NameLen = byte_size(Name),
+            NameLen =< MaxLen
+                andalso byte_size(Head) > 0
+                andalso NameLen > byte_size(Host)
+                andalso lists:all(fun is_name_char/1, binary_to_list(Head))
+                andalso byte_size(Host) > 0
+                andalso lists:all(fun is_host_char/1, binary_to_list(Host));
+        _ ->
+            false
+    end.
+
+is_name_char(C) ->
+    (C >= $a andalso C =< $z)
+        orelse (C >= $A andalso C =< $Z)
+        orelse (C >= $0 andalso C =< $9)
+        orelse C =:= $_ orelse C =:= $-.
+
+is_host_char(C) ->
+    is_name_char(C) orelse C =:= $..
 
 recv(Pid, Length, Timeout) ->
     recv(Pid, Length, 0, [], {erlang:system_time(millisecond), Timeout}).

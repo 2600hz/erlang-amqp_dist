@@ -16,6 +16,8 @@
 %%   t1_initiator     PeerNode GateFile OkFile StopFile WaitMs
 %%   t1_acceptor      PeerNode GateFile OkFile StopFile WaitMs
 %%   t2_simultaneous  PeerNode GateFile WaitForPeerMs
+%%   t8_security      UnknownNode WaitMs ReadyProbe AttackDone EvilName BombName
+%%   t8_attack        QueueBin EvilName BombName
 %%   t3_handshake_buffering GateFile RemoteNode -> T3 handshake buffering
 %%   t4_burst         PeerNode Count SmallSize BigSize
 %%   t4_idle          WaitMs                 -> wait for >= 1 node, then idle
@@ -211,6 +213,93 @@ do_role("t6_selfheal", [UnknownNode, WaitMs]) ->
      ,nodes_ok => is_map(catch gen_server:call(whereis(amqp_dist_acceptor), nodes))
      };
 
+
+%%   t8_security UnknownNode WaitMs ReadyProbe AttackDone EvilName BombName
+%%
+%% C2: the acceptor must survive hostile pre-auth frames. Wait for the
+%% broker/discovery setup, report the acceptor is up via ReadyProbe (so
+%% the suite knows the attack can start), then wait for AttackDone (the
+%% attacker has published hostile frames), and finally report "acceptor
+%% alive + hostile names not interned".
+%% The EvilName/BombName are shape-invalid (no '@') so they exercise the
+%% safe_node_name validation path; a valid-shaped but un-interned name
+%% would be interned once (bounded by the shape/length gate) -- the
+%% unbounded/invalid faucet is what C2 closes.
+do_role("t8_security", [_UnknownNode, WaitMs, ReadyProbe, AttackDone, EvilName, BombName]) ->
+    {ok, _} = wait_until(fun() ->
+                                 case whereis(amqp_dist_acceptor) of
+                                     P when is_pid(P) ->
+                                         case is_process_alive(P)
+                                             andalso is_map(catch gen_server:call(P, nodes)) of
+                                             true -> {done, ok};
+                                             false -> pending
+                                         end;
+                                     _ -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    timer:sleep(1500),
+    ok = write_probe(ReadyProbe, #{acceptor => sanitize(whereis(amqp_dist_acceptor))}),
+    ok = wait_for_file(AttackDone, 30000, 100),
+    timer:sleep(1500),
+    #{acceptor_alive => is_process_alive(whereis(amqp_dist_acceptor))
+     ,evil_interned => atom_interned_binary(list_to_binary(EvilName))
+     ,bomb_interned => atom_interned_binary(list_to_binary(BombName))
+     ,nodes_ok => is_map(catch gen_server:call(whereis(amqp_dist_acceptor), nodes))
+     };
+
+%% t8_attack QueueBin EvilName BombName
+%%
+%% The hostile publisher: from a raw AMQP connection, publish onto the
+%% shared "amq.headers" exchange (a) evil discovery heartbeats --
+%% correlation_id = shape-invalid EvilName, (b) an ATOM_EXT atom-bomb
+%% payload body (base64 = term_to_binary of a never-interned atom -- the
+%% pre-C2 decoder would intern it), and (c) a forged {amqp_dist, connect}
+%% with EvilName toward a node queue (QueueBin). All must be dropped by
+%% the acceptor without a crash and without interning the names.
+do_role("t8_attack", [QueueBin, EvilName, BombName]) ->
+    BombNameBin = list_to_binary(BombName),
+    AtomBombBin = <<131, 100, (byte_size(BombNameBin)):16, BombNameBin/binary>>,
+    Now = os:system_time(microsecond),
+    EvilProps = #'P_basic'{correlation_id = list_to_binary(EvilName)
+                          ,reply_to = <<"honeypot_queue">>
+                          ,timestamp = Now
+                          ,headers = [{<<"distribution.ping">>, bool, true}
+                                     ,{<<"node.start">>, timestamp, Now}
+                                     ]
+                          },
+    {ok, Conn} = amqp_connection:start(
+                   #amqp_params_network{username = <<"guest">>,
+                                        password = <<"guest">>,
+                                        host = "localhost"}),
+    {ok, Ch} = amqp_connection:open_channel(Conn),
+    [begin
+         ok = amqp_channel:call(
+                Ch, #'basic.publish'{exchange = <<"amq.headers">>,
+                                     routing_key = <<>>},
+                #amqp_msg{props = EvilProps,
+                          payload = amqp_dist_node:encode(keep_alive)})
+     end || _ <- lists:seq(1, 5)],
+    ok = amqp_channel:call(
+           Ch, #'basic.publish'{exchange = <<"amq.headers">>,
+                                routing_key = <<>>},
+           #amqp_msg{props = EvilProps,
+                     payload = base64:encode(AtomBombBin)}),
+    %% Forged connect toward the observer (best-effort routing key: the
+    %% headers-exchange frames above are the actual attack surface; the
+    %% node-queue connect path is additionally covered by the unit
+    %% decode tests).
+    catch amqp_channel:call(
+            Ch, #'basic.publish'{exchange = <<>>,
+                                 routing_key = list_to_binary(QueueBin)},
+            #amqp_msg{props = #'P_basic'{correlation_id = list_to_binary(EvilName),
+                                         reply_to = <<"fake_remote_q">>},
+                      payload = base64:encode(AtomBombBin)}),
+    timer:sleep(500),
+    catch amqp_connection:close(Conn),
+    #{published_evil_heartbeats => 5
+     ,atom_bombs => 1
+     ,forged_connect => 1
+     };
 
 %% ------------------------------------------------------------------
 %% t7_reconnect PeerNode UpProbe DownProbe WaitMs
@@ -597,6 +686,15 @@ do_role("t5_introspect", [WaitMs]) ->
       ,fullsweep_after => process_fullsweep(P)
       ,status => process_status(P)
       } || P <- Procs].
+%% C2 helper: is the (binary) name already interned as an atom?
+atom_interned_binary(Bin) ->
+    try
+        _ = binary_to_existing_atom(Bin, utf8),
+        true
+    catch
+        error:badarg -> false
+    end.
+
 collect_t3(0, _Timeout) ->
     receive
         Unexpected ->

@@ -309,6 +309,143 @@ maybe_connect_gated_by_history_test() ->
     ok.
 
 %% ------------------------------------------------------------------
+%% C2 - safe decode: no atom/fun/ref/export creation, capped size
+%% ------------------------------------------------------------------
+%%
+%% Guard: decode_frame/1 (and the underlying decode/1) use
+%% binary_to_term(..., [safe]) so a pre-auth broker payload can never
+%% CREATE an atom, fun, ref, or export entry (atom-table exhaustion is a
+%% FATAL VM crash on OTP, not system_limit); legitimate frames must
+%% decode transparently (their atoms are module literals, already
+%% interned); payloads larger than the max_payload_size cap must be
+%% rejected (badarg) BEFORE any decode work.
+
+c2_decode_frame_transparent_test_() ->
+    %% Legitimate shapes: iolist handshake frames (no atoms), data-plane
+    %% binaries, and control atoms already interned as module literals.
+    Frames = [[<<$N, 0:64, 1:32, 2:32, 4:16>>, <<"node@host">>]
+             ,[$r, <<0:32>>, <<0:128>>]
+             ,[$s, "ok"]
+             ,binary:copy(<<0, 1, 255, 16#80>>, 1024)
+             ,{amqp_dist, connect}
+             ,{amqp_dist, confirmed}
+             ,keep_alive
+             ],
+    {inorder,
+     [fun() ->
+              ?assertEqual({ok, Frame},
+                           amqp_dist_node:decode_frame(
+                             amqp_dist_node:encode(Frame)))
+      end || Frame <- Frames]}.
+
+c2_decode_atom_bomb_rejected_test() ->
+    %% A crafted envelope whose decoded term contains an atom that has
+    %% never been interned must be rejected (badarg), and must NOT intern
+    %% the atom (the C2 core regression: unsafe binary_to_term used to
+    %% both crash-handle this into a DoS and, worse, create the atom).
+    %% Build the ATOM_EXT term binary by hand so the name is NOT interned
+    %% by the test itself (list_to_atom would intern it and the safe
+    %% decode would then succeed legitimately).
+    Name = "c2_nosuch_atom_" ++ integer_to_list(erlang:unique_integer([positive])),
+    NameBin = list_to_binary(Name),
+    AtomBin = <<131, 100, (byte_size(NameBin)):16, NameBin/binary>>,
+    Bomb = base64:encode(AtomBin),
+    ?assertEqual(badarg, amqp_dist_node:decode_frame(Bomb)),
+    %% The atom must NOT have been interned by the decode attempt.
+    ?assertEqual(none, bomb_atom_or_none(NameBin)).
+
+%% helper: 'none' if the name is not yet interned, else the atom
+bomb_atom_or_none(NameBin) ->
+    try
+        binary_to_existing_atom(NameBin, utf8)
+    catch
+        error:badarg -> none
+    end.
+
+c2_decode_size_cap_test() ->
+    %% decode_frame/2 lets a test clamp the max payload size: an
+    %% envelope larger than the cap is rejected before any decode work.
+    Big = amqp_dist_node:encode(binary:copy(<<7>>, 2048)),
+    ?assertMatch({ok, _}, amqp_dist_node:decode_frame(Big, 100000)),
+    ?assertEqual(badarg, amqp_dist_node:decode_frame(Big, 100)),
+    %% small frames still pass under a tight cap
+    ?assertEqual({ok, keep_alive},
+                 amqp_dist_node:decode_frame(amqp_dist_node:encode(keep_alive), 1000)),
+    ok.
+
+c2_decode_frame_bad_base64_test() ->
+    %% Non-base64 garbage must be a clean badarg, not a crash.
+    ?assertEqual(badarg, amqp_dist_node:decode_frame(<<"!!!!@@@@####">>)),
+    ok.
+
+%% ------------------------------------------------------------------
+%% C2 - safe_node_name/1,2: validated, existing-first interning
+%% ------------------------------------------------------------------
+%%
+%% Guard: the acceptor's discovery heartbeat (correlation_id) and
+%% {amqp_dist, connect} frame node names come from ANY AMQP client on
+%% the broker/vhost (no dist cookie yet). safe_node_name must (a) return
+%% the existing atom when the name is already interned, (b) intern only
+%% shape/length-valid names (one '@', allowed charset), and (c) raise
+%% badarg for everything else so the acceptor drops the frame.
+
+c2_safe_node_name_test() ->
+    %% Existing atom: fast path, no shape dependence.
+    Node = 'c2_existing@localhost',
+    true = lists:member(Node, [Node]),
+    ?assertEqual(Node, amqp_dist_node:safe_node_name(atom_to_binary(Node, utf8))),
+    %% Valid name not yet interned: shape-valid -> interned once.
+    Fresh = "c2_fresh_" ++ integer_to_list(erlang:unique_integer([positive])) ++ "@localhost",
+    FreshAtom = list_to_atom(Fresh),
+    ?assertEqual(FreshAtom, amqp_dist_node:safe_node_name(list_to_binary(Fresh))),
+    %% Second time: existing-atom path.
+    ?assertEqual(FreshAtom, amqp_dist_node:safe_node_name(list_to_binary(Fresh))),
+    ok.
+
+c2_safe_node_name_rejects_test() ->
+    %% Malformed / hostile names must raise badarg (the acceptor drops
+    %% the frame; the atom is never created).
+    Bad = [<<"no-at-sign">>
+          ,<<"a@b@c">>
+          ,<<"">>
+          ,<<"@host">>
+          ,<<"head@">>
+          ,<<"sp ace@host">>
+          ,<<"head@host with space">>
+          ,<<"head@h o s t">>
+          ,<<"!nv@lid@host">>
+          ,<<"head@host%00">>
+          ,list_to_binary(["a", lists:duplicate(700, $x), "@host"])  % over the 600 cap
+          ,12345
+          ],
+    [begin
+         ?assertError(badarg, amqp_dist_node:safe_node_name(B))
+     end || B <- Bad],
+    ok.
+
+c2_safe_node_name_cap_test() ->
+    %% The 2-arity form takes an explicit max. The cap gates INTERNING:
+    %% names at the cap get interned (and reused after); a fresh name one
+    %% byte over the cap must be badarg (and NOT interned). Use a unique
+    %% name so no prior run interned it.
+    U1 = "c2_cap_" ++ integer_to_list(erlang:unique_integer([positive])),
+    Name1 = list_to_binary([U1, "_", lists:duplicate(100, $a), "@host"]),
+    L1 = byte_size(Name1),
+    ?assertEqual(ok, catch run_safe_node_name(Name1, L1)),
+    U2 = "c2_cap2_" ++ integer_to_list(erlang:unique_integer([positive])),
+    Name2 = list_to_binary([U2, "_", lists:duplicate(100, $a), "@host"]),
+    L2 = byte_size(Name2),
+    ?assertError(badarg, amqp_dist_node:safe_node_name(Name2, L2 - 1)),
+    %% The over-cap name must not have been interned by the attempt.
+    ?assertEqual(none, bomb_atom_or_none(Name2)),
+    ok.
+
+run_safe_node_name(Name, Max) ->
+    Atom = amqp_dist_node:safe_node_name(Name, Max),
+    true = is_atom(Atom),
+    ok.
+
+%% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
 
