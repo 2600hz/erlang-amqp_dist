@@ -46,6 +46,8 @@
 -ifdef(TEST).
 -export([death_row/0
         ,death_row/1
+        ,safe_send/2
+        ,safe_recv/3
         ]).
 -endif.
 
@@ -333,6 +335,52 @@ send_fun() ->
              call_ctrlr(Ctrlr, {send, Packet})
     end.
 
+%% M1 (PLAN.md): f_send contract guard.
+%%
+%% The f_send argument may be an iolist (dist_util sends every handshake
+%% frame as an iolist, e.g. [$N, Flags:64, ...]) or -- in principle, per
+%% the gen_tcp:send/2 contract -- a bare binary (M2). Normalize with
+%% iolist_to_binary/1 (accepts both; list_to_binary/1 raises badarg on a
+%% bare binary).
+%%
+%% The returned value is the node's normalized send result (M1): a dead
+%% node (gen_server:call noproc exit) or a badarg is mapped to
+%% {error, closed}, a call timeout to {error, timeout} -- all shapes
+%% to_port/3 handles cleanly ({error, closed} self-delivers + continues,
+%% {error, _} -> ?shutdown2). In particular this must NOT be a crash
+%% (case_clause in to_port) and must NOT exit the controller loop like a
+%% 'DOWN' before the f_send reply is delivered would.
+safe_send(Pid, Data) ->
+    try amqp_dist_node:send(Pid, iolist_to_binary(Data)) of
+        Res -> Res
+    catch
+        error:{badarg, _} -> {error, closed};
+        error:badarg -> {error, closed};
+        exit:{noproc, {gen_server, call, _}} -> {error, closed};
+        exit:noproc -> {error, closed};
+        exit:{timeout, {gen_server, call, _}} -> {error, timeout}
+    end.
+
+%% M3 (PLAN.md): f_recv contract guard. amqp_dist_node:recv/3 can return
+%% {error, empty} (a mis-shaped decode or a decoded non-byte term, C2),
+%% which every dist_util f_recv call site treats as garbage via the
+%% ?shutdown2 catch-all -- but the bare-`{error, empty}` tuple here
+%% would exit the controller loop before replying. Translate it to
+%% {error, timeout} (the shape dist_util wraps with
+%% {recv_*_failed, timeout}) so the handshake fails cleanly instead of
+%% with {dist_controller_exit, {error, empty}}.
+safe_recv(Pid, Length, Timeout) ->
+    try amqp_dist_node:recv(Pid, Length, Timeout) of
+        {error, empty} -> {error, timeout};
+        Res -> Res
+    catch
+        error:{badarg, _} -> {error, closed};
+        error:badarg -> {error, closed};
+        exit:{noproc, {gen_server, call, _}} -> {error, closed};
+        exit:noproc -> {error, closed};
+        exit:{timeout, {gen_server, call, _}} -> {error, timeout}
+    end.
+
 recv_fun() ->
     fun (Ctrlr, Length, Timeout) ->
            call_ctrlr(Ctrlr, {recv, Length, Timeout})
@@ -430,12 +478,17 @@ dist_cntrlr_setup_loop(Pid, TickHandler, Sup) ->
             dist_cntrlr_setup_loop(Pid, TickHandler, Sup);
 
         {Ref, From, {send, Packet}} ->
-            Res = amqp_dist_node:send(Pid, list_to_binary(Packet)),
+            %% M1/M2: normalize the packet (iolist OR bare binary) and
+            %% never crash the controller loop on a dead node -- the
+            %% handshake f_send must see ok | {error, _} only.
+            Res = safe_send(Pid, Packet),
             From ! {Ref, Res},
             dist_cntrlr_setup_loop(Pid, TickHandler, Sup);
 
         {Ref, From, {recv, Length, Timeout}} ->
-            Res = amqp_dist_node:recv(Pid, Length, Timeout),
+            %% M3: a mis-shaped decode ({error, empty}) must not exit the
+            %% loop before replying; translate to {error, timeout}.
+            Res = safe_recv(Pid, Length, Timeout),
             From ! {Ref, Res},
             dist_cntrlr_setup_loop(Pid, TickHandler, Sup);
 

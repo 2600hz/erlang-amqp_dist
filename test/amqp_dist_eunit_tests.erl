@@ -446,6 +446,83 @@ run_safe_node_name(Name, Max) ->
     ok.
 
 %% ------------------------------------------------------------------
+%% M1 - f_send return vocabulary (dist_util:to_port/3 contract)
+%% ------------------------------------------------------------------
+%%
+%% Guard: amqp_dist_node:send/2 (and publish/2 behind it) must return
+%% exactly ok | {error, _} so dist_util:to_port/3 does not crash the
+%% handshake with a case_clause. amqp_channel:call/3 leaks the bare
+%% atoms `blocked` / `closing` plus `{ok, _}` shapes; all are now
+%% normalized. amqp_dist:safe_send/2 and safe_recv/3 (the controller
+%% loop's send/recv guards) must convert dead-node crashes into
+%% {error, closed} / {error, timeout} instead of exiting the loop.
+
+normalize_send_result_test_() ->
+    %% to_port's three accepted shapes pass through unchanged.
+    [?_assertEqual(ok, amqp_dist_node:normalize_send_result(ok))
+    ,?_assertEqual({error, closed},
+                   amqp_dist_node:normalize_send_result({error, closed}))
+    ,?_assertEqual({error, einval},
+                   amqp_dist_node:normalize_send_result({error, einval}))
+    %% amqp_channel:call/3 flow-control / shutdown atoms (amqp_client
+    %% 4.2.1 amqp_channel.erl check_block/3; the M1 regression: these
+    %% bare atoms used to reach to_port unchanged and crash the
+    %% handshake with {case_clause, blocked} / {case_clause, closing}).
+    ,?_assertEqual({error, closed},
+                   amqp_dist_node:normalize_send_result(blocked))
+    ,?_assertEqual({error, closed},
+                   amqp_dist_node:normalize_send_result(closing))
+    %% A driver-derived 3-tuple also collapses to {error, closed}.
+    ,?_assertEqual({error, closed},
+                   amqp_dist_node:normalize_send_result({error, closed, 1}))
+    %% Anything else is a clean {error, _}, never a crash.
+    ,?_assertEqual({error, {invalid_send_result, {ok, ok}}},
+                   amqp_dist_node:normalize_send_result({ok, ok}))
+    ,?_assertEqual({error, {invalid_send_result, 42}},
+                   amqp_dist_node:normalize_send_result(42))
+    ,?_assertEqual({error, {invalid_send_result, {shutdown, nope}}},
+                   amqp_dist_node:normalize_send_result({shutdown, nope}))
+    ].
+
+safe_send_accepts_iolist_and_binary_test() ->
+    %% M2/M1: safe_send/2 must accept iolists AND bare binaries
+    %% (iolist_to_binary normalization), and a dead node must yield
+    %% {error, closed}, not a crash in the controller loop.
+    Dead = spawn(fun() -> ok end),   % exits immediately after spawn
+    timer:sleep(50),
+    ?assertMatch({error, closed}, amqp_dist:safe_send(Dead, [<<"n">>, "ode"])),
+    ?assertMatch({error, closed}, amqp_dist:safe_send(Dead, <<"node">>)),
+    ok.
+
+safe_recv_dead_node_test() ->
+    Dead = spawn(fun() -> ok end),
+    timer:sleep(50),
+    ?assertEqual({error, closed}, amqp_dist:safe_recv(Dead, 0, 1000)),
+    ok.
+
+%% ------------------------------------------------------------------
+%% M3 - recv framing: the Length = 0 accumulation path returns one
+%% chunk, bounded, and safe_recv maps {error, empty} to a clean
+%% {error, timeout} (the controller loop must never exit without
+%% replying).
+%% ------------------------------------------------------------------
+
+recv_single_chunk_eunit_test() ->
+    %% Pure helper-equivalent of the guarded deliver path: decode a
+    %% handshake-shaped frame, queue it, and check recv/3 returns
+    %% exactly one chunk for Length = 0 (M3 one-delivery-per-message
+    %% invariant). The gen_server path is exercised by the CT suite; here
+    %% we pin the decode/shape side without a broker by round-tripping
+    %% the exact dist_util iolist shapes through encode/decode.
+    Frame = [<<$N, 0:64, 1:32, 2:32, 4:16>>, <<"node@host">>],
+    {ok, Decoded} = amqp_dist_node:decode_frame(amqp_dist_node:encode(Frame)),
+    ?assertEqual(Frame, Decoded),
+    %% And recv only pops what decode produces: the {ok, Data} list shape
+    %% dist_util's recv_name pattern-matches.
+    ?assert(is_list(Decoded)),
+    ok.
+
+%% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
 

@@ -40,6 +40,7 @@
 -ifdef(TEST).
 -export([decode_frame/2
         ,safe_node_name/2
+        ,normalize_send_result/1
         ,send_pending/2
         ]).
 -endif.
@@ -79,7 +80,41 @@ publish(Data, #{channel := Channel, queue := Q, exchange := X, remote_queue := R
     Props = #'P_basic'{correlation_id = atom_to_binary(node(), utf8), reply_to = Q, timestamp = os:system_time(microsecond)},
     Publish = #'basic.publish'{exchange = X, routing_key = RK, mandatory = true},
     Encoded = encode(Data),
-    {amqp_channel:call(Channel, Publish, #amqp_msg{props = Props, payload = Encoded}), byte_size(Encoded)}.
+    {normalize_send_result(amqp_channel:call(Channel, Publish, #amqp_msg{props = Props, payload = Encoded})), byte_size(Encoded)}.
+
+%% M1 (PLAN.md): normalize an amqp_channel:call/3 result to the exact
+%% f_send return vocabulary dist_util:to_port/3 accepts
+%% (lib/kernel/src/dist_util.erl):
+%%
+%%   ok
+%%   {error, closed}   -> to_port self-delivers {tcp_closed, Socket}
+%%                        to the setup process and CONTINUES;
+%%   {error, _}        -> to_port ?shutdown2(_, {f_send_failed, Error});
+%%   anything else     -> NO matching clause -> {case_clause, Value}
+%%                        crash inside the handshake process.
+%%
+%% amqp_channel:call/3 (amqp_client 4.2.1 amqp_channel.erl:142-150,
+%% check_block/3 :904-909) returns the BARE ATOMS `blocked` (publisher
+%% flow control) and `closing` (channel/connection shutting down) for a
+%% basic.publish, plus `{ok, Method}` / `{error, Reason}` shapes. Both
+%% bare atoms used to reach to_port as-is and crash handle_call with
+%% {case_clause, closing} / {case_clause, blocked} mid-handshake.
+%% Normalize them to the closing-connection convention ({error, closed})
+%% so the dying-channel case follows the same self-deliver+continue path
+%% as a closed TCP socket; anything unexpected becomes {error, _}.
+-spec normalize_send_result(term()) -> ok | {error, term()}.
+normalize_send_result(ok) ->
+    ok;
+normalize_send_result({error, _} = Error) ->
+    Error;
+normalize_send_result(blocked) ->
+    {error, closed};
+normalize_send_result(closing) ->
+    {error, closed};
+normalize_send_result({error, closed, _More}) ->
+    {error, closed};
+normalize_send_result(Other) ->
+    {error, {invalid_send_result, Other}}.
 
 %%--------------------------------------------------------------------------
 %% gen_server callbacks

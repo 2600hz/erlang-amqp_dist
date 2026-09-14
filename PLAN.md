@@ -27,9 +27,19 @@ can never create an unbounded atom sink; malformed pre-auth frames fail closed. 
 48/48, CT 14/14 incl. new `t8_security` hostile-frame case). See the C2 section,
 "C2 fix approach (Phase 3)" and "Phase 3 status" below.
 
-Next fix: **C4** (dead per-node AMQP channel/queue recovery — the remaining open **C**);
-M1/M2/M3 are the closest C-adjacent follow-ups (m3 is on the same node data path as C2;
-M2/M3 are partially hardened by the C2 data-plane decode).
+**Phase 4 — C4 is complete and green on OTP 26/27/28** (dead per-node AMQP
+channel/queue/consumer is now self-healing: every loss entry point funnels into
+`c4_recover`, which rebuilds on a whole fresh broker connection with a stable queue
+name, fail-loud stop, and `probe/1` testability; EUnit 48/48, CT 15/15 incl. new
+`t9_recovery` channel-loss case). See the C4 section and "Phase 4 status" below.
+
+**Phase 5 — M1 is complete and green on OTP 26/27/28** (the f_send return vocabulary
+is normalized to `ok | {error,_}` at the node and guarded at the controller loop so
+`dist_util:to_port/3` can never see a bare `blocked`/`closing` or a dead-node crash;
+EUnit 60/60, CT 15/15). See the M1 section and "Phase 5 status (M1)" below.
+
+Next fix: **M3** (recv framing — one-delivery-per-message is load-bearing and
+unenforced; M2 is mostly landed by the M1 send-path normalization, M4/M5 stay open).
 
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
@@ -51,8 +61,8 @@ Legend:
 | C2 | C | data plane decode | `binary_to_term`/`binary_to_atom` on broker payloads before any cookie/auth check → VM-wide DoS, fake nodes — **fixed (Phase 3), green 26/27/28** |
 | C3 | C | acceptor `maybe_connect` | sign inversion + ms/µs mix makes auto-reconnect after disconnect never fire — **fixed (Phase 2, commit `33ecb99`), green 26/27/28** |
 | C4 | C | node channel recovery | dead per-node channel/queue (basic.cancel / channel DOWN) → dangling connection, no re-creation — **fixed (Phase 4), green 26/27/28** |
-| M1 | M | dist_util `f_send` contract | send path can return non-`ok`/`{error,_}` values → `case_clause` mid-handshake |
-| M2 | M | send framing | `list_to_binary(Packet)` is only accidentally safe; f_send may be given a bare binary |
+| M1 | M | dist_util `f_send` contract | send path can return non-`ok`/`{error,_}` values → `case_clause` mid-handshake — **fixed (Phase 5), green 26/27/28** |
+| M2 | M | send framing | `list_to_binary(Packet)` is only accidentally safe; f_send may be given a bare binary — **send-path normalization landed with M1 (Phase 5)** |
 | M3 | M | recv framing | one-delivery-per-message assumption is load-bearing and unenforced |
 | M4 | M | `other_version` | hardcoded `5` is dead weight (field never read by dist_util) |
 | M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity |
@@ -595,6 +605,80 @@ Caveats / things to validate:
   controller should translate.
 - Validation: unit test the send fun's replies against the shapes `to_port` accepts.
 
+### M1 fix approach (Phase 5)
+
+1. **Normalize at the node** — `amqp_dist_node:publish/2` now routes the raw
+   `amqp_channel:call/3` result through `normalize_send_result/1` (TEST-exported):
+   `ok` and `{error, Reason}` pass through; the bare atoms `blocked` (publisher flow
+   control) and `closing` (channel/connection shutting down) that
+   `amqp_channel:call/3` returns for `basic.publish`
+   (`amqp_channel.erl:142-150,904-909`, `check_block/3`) become `{error, closed}`;
+   a driver-3-tuple `{error, closed, More}` collapses to `{error, closed}`; anything
+   else becomes `{error, {invalid_send_result, Other}}`. The
+   `handle_call({send, Data})` reply is therefore always `ok | {error, _}` — the exact
+   vocabulary `dist_util:to_port/3` matches (`dist_util.erl` `to_port/3`,
+   26.2.5:1121-1130 / 28.5.0.4:1128-1137: `ok`, `{error, closed}` self-delivers
+   `{tcp_closed, Socket}` + continues, `{error, _}` → `?shutdown2(_, {f_send_failed,
+   _})`, and **anything else is a `case_clause` crash** in the spawned
+   do_setup/do_accept handshake process → `conn_own_exit` → unclean `nodedown`).
+   `{error, closed}` maps the dying-channel case onto the same self-deliver+continue
+   path as a closed TCP socket.
+2. **Guard at the controller loop** — `dist_cntrlr_setup_loop`'s `{send, Packet}`
+   handler (which previously did `amqp_dist_node:send(Pid, list_to_binary(Packet))`
+   raw) now calls `amqp_dist:safe_send/2` (TEST-exported): normalizes the packet with
+   `iolist_to_binary/1` (also lands M2's send shape — bare binaries are accepted, so
+   a future OTP change passing a single binary cannot `badarg`), and converts a dead
+   node (`exit` `noproc` from the `gen_server:call`) or a `badarg` into
+   `{error, closed}` instead of exiting the controller loop before replying.
+3. **Guard `recv` too (M3-adjacent)** — the `{recv, Length, Timeout}` handler now
+   calls `amqp_dist:safe_recv/3`: a mis-shaped decode that `recv/3` reports as
+   `{error, empty}` is translated to `{error, timeout}` (the shape `dist_util` wraps
+   as `{recv_*_failed, timeout}` via its `?shutdown2` catch-alls) instead of exiting
+   the loop with `{dist_controller_exit, {error, empty}}`; dead/crashed node cases
+   collapse to `{error, closed}`/`{error, timeout}`.
+4. **Tests** — EUnit (60 total, was 48): `normalize_send_result/1` matrix (the three
+   `to_port` shapes pass through; `blocked`/`closing` → `{error, closed}`;
+   `{error, closed, More}` → `{error, closed}`; `{ok, ok}`/`42`/`{shutdown, nope}` →
+   `{error, {invalid_send_result, _}}`), `safe_send/2` with iolist AND bare binary
+   against a dead node (both `{error, closed}`, never a crash), `safe_recv/3` on a
+   dead node (`{error, closed}`), and the M3 shape pin (decode of the exact dist_util
+   iolist frames stays a list). CT 15/15 unchanged (all existing cases green; the
+   handshake/teardown/t7 cases exercise the guarded send/recv paths in situ).
+5. **Validation** — EUnit 60/60 and CT 15/15 on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4.
+   Pre-fix code: a `blocked`/`closing` result (or a dead-node `noproc` from the
+   controller loop) reached the handshake process as a `case_clause` /
+   `{dist_controller_exit, ...}`.
+
+### Phase 5 status (M1)
+
+| Item | Status |
+|------|--------|
+| `normalize_send_result/1` at `publish/2` + TEST export | ✅ done |
+| `safe_send/2` (iolist_to_binary + dead-node guard) in setup loop | ✅ done |
+| `safe_recv/3` (`{error, empty}` → `{error, timeout}`, dead-node guard) | ✅ done |
+| EUnit: `normalize_send_result` matrix + `safe_send`/`safe_recv` guards + M3 shape (60 total) | ✅ done |
+| CT 15/15 green on 26/27/28 (handshake/teardown paths exercise guarded send/recv) | ✅ done |
+| Full matrix green (26/27/28, EUnit 60/60 + CT 15/15) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5 / 27.3.4.15 / 28.5.0.4 kernel sources
++ vendored amqp_client 4.2.1): `dist_util:to_port/3` matches exactly `{error,
+closed}` (self-delivers `{tcp_closed, Socket}` to the handshake process and returns
+`ok`), `{error, _}` (`?shutdown2` → `{f_send_failed, Error}` exit), and `ok`; any
+other value is a `case_clause` crash inside the handshake process (26.2.5:1121-1130,
+28.5.0.4:1128-1137 — identical bodies). `amqp_channel:call/3`'s documented contract is
+`amqp_method() | ok | blocked | closing` (amqp_channel.erl:142-150); `blocked`/
+`closing` come from `check_block/3` (:904-909) and are returned bare for a
+`basic.publish` on a flow-controlled or closing channel — the two values that actually
+reach `to_port` and trigger the crash today. The reference carrier `inet_tcp_dist`
+can never produce them (its f_send is `inet_tcp:send/2` → `prim_inet:send/3`, which
+only ever returns `ok | {error, Reason}` — prim_inet.erl 26.2.5:553-559,
+28.5.0.4:561-567); `send_status/2` (dist_util 26.2.5:1095-1119) is the only other
+f_send call site and treats non-`{error,_}` as success (more forgiving — no change
+needed there). `send_pending`/`flush_controller` never call f_send. `to_port`'s
+`{error, closed}` self-delivery runs while the DistCtrl is still alive; the controller
+loop's existing `{amqp_closed, Pid}` / `{tcp_closed, Pid}` branches then exit
+`connection_closed`, matching the TCP con_loop teardown path.
+
 ---
 
 ## M2 — `list_to_binary(Packet)` is only accidentally safe
@@ -612,16 +696,25 @@ Why it matters:
   `f_send` contract is `gen_tcp:send/2` semantics — iolist **or binary** — and
   `list_to_binary(Binary)` raises `badarg`. Any future OTP change or internal call
   passing a single binary (or the code being reused) fails.
+- **Status: the send-path half landed with M1 (Phase 5)** — the controller loop's
+  `{send, Packet}` handler now normalizes via `amqp_dist:safe_send/2`
+  (`iolist_to_binary/1`, which accepts iolists AND bare binaries), so a single
+  binary can no longer `badarg` on the f_send path. The data-plane output loop
+  (`dist_cntrlr_send_data`) and the test-only `{send, From, Ref, Data}` handler still
+  pass the `dist_ctrl_get_data` binary straight to `amqp_dist_node:send/2`, which is
+  correct (the data plane is a flat binary by construction); the T7 EUnit
+  `encode_binary_input_test` remains the tripwire for those paths.
 - `iolist_to_binary/1` also accepts bare binaries (and unicode chars are irrelevant
   here), so it is the safer normalization.
 
 Caveats / things to validate:
 
-- Confirm the actual input shape seen at runtime (add a probe/log).
+- Confirm the actual input shape seen at runtime (add a probe/log) — `safe_send/2`
+  now accepts both shapes regardless.
 - Note the payload is term-encoded before publishing anyway, so normalization choice has
   no on-the-wire effect; it is purely about not crashing.
-- Validation: a small unit test calling the send fun with a binary, an iolist, and a
-  deep iolist.
+- Validation: `safe_send/2` is unit-tested with a binary, an iolist, and a dead-node
+  target (M1 Phase 5 EUnit).
 
 ---
 
