@@ -50,7 +50,7 @@ Legend:
 | C1 | C | acceptor `best_node` + `expire` | `hd([])` crash on expired node kills the acceptor and everything on it; `is_up` never goes false — **fixed (Phase 1, commit `4ccc302`), green 26/27/28** |
 | C2 | C | data plane decode | `binary_to_term`/`binary_to_atom` on broker payloads before any cookie/auth check → VM-wide DoS, fake nodes — **fixed (Phase 3), green 26/27/28** |
 | C3 | C | acceptor `maybe_connect` | sign inversion + ms/µs mix makes auto-reconnect after disconnect never fire — **fixed (Phase 2, commit `33ecb99`), green 26/27/28** |
-| C4 | C | node channel recovery | dead per-node channel/queue (basic.cancel / channel DOWN) → dangling connection, no re-creation |
+| C4 | C | node channel recovery | dead per-node channel/queue (basic.cancel / channel DOWN) → dangling connection, no re-creation — **fixed (Phase 4), green 26/27/28** |
 | M1 | M | dist_util `f_send` contract | send path can return non-`ok`/`{error,_}` values → `case_clause` mid-handshake |
 | M2 | M | send framing | `list_to_binary(Packet)` is only accidentally safe; f_send may be given a bare binary |
 | M3 | M | recv framing | one-delivery-per-message assumption is load-bearing and unenforced |
@@ -463,6 +463,104 @@ Caveats / things to validate:
   controller/input loops already handle)?
 - Validation: integration test broker restart with two connected nodes; assert node
   re-discovery/reconnect within a bounded time.
+
+> **Phase 4 status: fixed.** Channel/queue/consumer loss is now self-healing in place;
+> see "C4 fix approach (Phase 4)" and "Phase 4 status" below. The write-up above stays
+> as history; the fix approach section supersedes the open caveats.
+
+### C4 fix approach (Phase 4)
+
+1. **One recovery funnel** — every C4 entry point now casts `c4_recover`
+   (`handle_cast(c4_recover, ...)`, the node's own `handle_cast`), so the gen_server is
+   never re-entered from inside a `handle_info` and recovery runs to completion before
+   the next message. Entry points: broker-sent `{server_cancel, #'basic.cancel'{}}`
+   (was ignored → silent data-path death), client-initiated `#'basic.cancel'{}`,
+   channel `'DOWN'`, and the cast itself. `c4_recover/1` handles three shape cases:
+   connected-phase (full in-place rebuild), init-phase (reply the waiting
+   `do_setup`/`do_accept` caller `{error, c4_channel_lost}` then stop), and
+   pre-channel (fail loud).
+2. **Fresh connection, not fresh channel** — a whole new broker connection
+   (+redeclare/reconsume the per-node queue) is the only reliable recovery. An
+   exclusive queue is owned by the **connection** pid, not the channel: a redeclare
+   from any *other* still-alive connection returns 405 `RESOURCE_LOCKED`. So recovery
+   closes the old connection, waits for it to be observed down (broker-side queue
+   deletion can lag the client close), then reopens and redeclares. Retries the whole
+   reopen on 405 for a bounded number of attempts (the old-connection teardown race is
+   observable in practice; C4 test + `rabbit_amqqueue.erl`/`rabbit_amqqueue_common`
+   exclusive-owner ground the 405 shape).
+3. **Distinguish connection-closing from channel loss** — a channel that dies with
+   `{shutdown, {connection_closing, _}}` is just the cascade of its connection's close
+   (amqp_client sends every channel that reason when the connection begins its close
+   handshake); recovery must not fight a dying connection, so that shape is deferred to
+   the connection `'DOWN'` handler.
+4. **Fail loud, never `{stop, normal}` on the loss/recovery path** — ERTS tears the
+   dist connection down only when the controller/owner EXITS; with this carrier a
+   `normal` exit of `amqp_dist_node` is silently dropped by the non-trapping `con_loop`
+   link (the pre-C4 "alive but silent" state was exactly this trap). Recovery failure
+   therefore stops with `{shutdown, {c4_recover_failed, Reason}}`; `c4_swap` preserves
+   `caller/controller/receiver` + refs + pending data so the ERTS dist connection (and
+   the `{data, ...}` flow) survives the rebuild.
+5. **Stable queue name across recovery** — `queue_name/1` is derived from
+   node()+action+peer (not the node or connection pid), so the peer's `amqp_dist_node`
+   (which publishes to the queue name it learned during the handshake) keeps hitting the
+   redeclared queue. This was a first-draft bug (the rebuilt queue name included the NEW
+   node pid) that broke the peer's mandatory=true publishes and tore the whole
+   connection down; caught by the C4 integration test.
+6. **Labelled deployments** — the acceptor now answers
+   `{broker_params, Label}` (its `brokers` map already stored
+   `#{connection_label => Label, params => Params}` per URI), so a labelled recovery
+   reconnects with the SAME decrypted credentials the acceptor is using instead of
+   falling back to the `connections` env list.
+7. **Testability probe** — `amqp_dist_node:probe/1` (+ `channel/1`, `connection/1`,
+   `phase/1`) returns the node's current channel/connection/phase/queue via a blocking
+   gen_server call, so an integration test can find a live channel, force its loss, and
+   wait for the rebuild with no race.
+8. **Tests** — CT `t9_recovery`: an observer peer connected to a friend; the role
+   locates its `amqp_dist_node` for the friend (via `$initial_call` + `probe`), forces a
+   server-initiated 406 `PRECONDITION_FAILED` by re-declaring its exclusive queue with
+   incompatible args, then asserts the node survives: new channel pid, fresh connection,
+   phase back to `connected`, friend still in `nodes()`, and an rpc round-trip still
+   succeeds. EUnit 48/48 + CT 15/15 on OTP 26.2.5/27.3.4.15/28.5.0.4. The 405
+   retry/reopen loop and the `{ok, {ok, _}}` return-shape bug in `c4_swap` were both
+   caught by this test.
+
+### Phase 4 status (C4)
+
+| Item | Status |
+|------|--------|
+| `c4_recover` cast funnel (all entry points: server_cancel / basic.cancel / channel DOWN) | ✅ done |
+| `c4_reopen`: fresh connection + queue redeclare/reconsume, old-conn `DOWN` wait + 405 retry | ✅ done |
+| channel-`DOWN` classification: `{connection_closing,_}` deferred to conn-`DOWN`, else rebuild | ✅ done |
+| `c4_swap` preserves controller/receiver/caller/data across rebuild | ✅ done |
+| Fail-loud stop (`{shutdown,{c4_recover_failed,_}}`, never `normal` on loss path) | ✅ done |
+| Stable queue name across recovery (peer keeps publishing to the same name) | ✅ done |
+| Acceptor `{broker_params, Label}` for labelled-deployment recovery | ✅ done |
+| `probe/1`+`channel/1`+`connection/1`+`phase/1` testability API | ✅ done |
+| CT: `t9_recovery` (server-406 channel loss → in-place rebuild, data path survives) | ✅ done |
+| Full matrix green (26/27/28, EUnit 48/48 + CT 15/15) | ✅ done |
+
+OTP-expert grounding used by this phase (amqp_client 4.2.1 vendored + RabbitMQ 4.0.x
+broker checkout + 26.2.5/27.3.4.15/28.5.0.4 kernel sources):
+a server soft channel close (404/405/406...) exits the channel with
+`{shutdown, {server_initiated_close, Code, Text}}` and the connection stays usable and
+re-numbers channels (`amqp_channels_manager:new_number/2` reuses the freed-below-smallest
+number) — only reply code 200 exits the channel `normal`
+(`amqp_channel.erl:736-743,853-859, handle_shutdown`); a broker `basic.cancel` is
+forwarded to the direct consumer as `{server_cancel, #'basic.cancel'{}}` while the
+channel STAYS ALIVE (`amqp_channel.erl:763-765`, `amqp_direct_consumer.erl:71-72`), so
+server-cancel recovery is driven by our own `c4_recover`, not by the channel exiting;
+RabbitMQ exclusive queues are owned by the CONNECTION pid (`rabbit_channel.erl:2404-2409`)
+and deleted only when the owning connection terminates
+(`rabbit_reader.erl:699,722` + `rabbit_amqqueue_common.erl:35-38`), so a redeclare from
+a different live connection is 405 `RESOURCE_LOCKED` (`rabbit_amqqueue.erl:795-808`) and
+any fresh-channel-on-same-connection reopen would have to outlive a 5 s channel-close
+window (channel reuse races queue redeclare — the whole-fresh-connection approach avoids
+that entirely; observed live: 405 → reopened channel dies → retry loop in test, plus the
+`amqp_gen_consumer` restart-intensity churn noted in the commit); net_kernel traps exits
+and tears the connection down on ANY registered-controller exit (`net_kernel.erl:1015,
+1452, 1740-1787, 1952-1967` — no normal/abnormal distinction), but in THIS carrier the
+intermediary `con_loop`/`dist_cntrlr_setup_loop` link is non-trapping, so a `normal`
+`amqp_dist_node` exit is silently dropped and the phantom persists — hence "fail loud".
 
 ---
 

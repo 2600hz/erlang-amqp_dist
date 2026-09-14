@@ -180,6 +180,18 @@ handle_call({connection, Node}, _From, #{nodes := Nodes, connections := Connecti
             end
     end;
 
+%% C4 (PLAN.md): labelled-deployment channel/queue recovery asks the
+%% acceptor for the broker connection params it is using for a label, so
+%% amqp_dist_node:c4_reopen/5 reconnects with the SAME (decrypted)
+%% credentials instead of falling back to the `connections` env list.
+%% The acceptor's `brokers` map (add_broker/4) keeps the original
+%% amqp_uri:parse output per URI together with its connection_label.
+handle_call({broker_params, Label}, _From, #{brokers := Brokers} = State) ->
+    case find_label_params(Label, Brokers) of
+        {ok, Params} -> {reply, {ok, Params}, State};
+        error -> {reply, {error, unknown_label}, State}
+    end;
+
 handle_call(_Request, _From, State) ->
     {reply, ok, State}.
 
@@ -902,6 +914,20 @@ add_broker(Label, Uri, Params, #{brokers := Brokers} = State) ->
             {ok, State#{brokers => Brokers#{Uri => #{connection_label => Label, params => Params}}}};
         _Exists ->
             {error, duplicated_broker_uri}
+    end.
+
+%% C4: find the amqp_params stored under a broker URI that carries the
+%% connection_label. Only one URI per broker ("duplicated_broker_uri" is
+%% rejected by add_broker/4), so the label lookup resolves to that URI.
+find_label_params(Label, Brokers) ->
+    case maps:fold(fun(Uri, #{connection_label := L, params := P}, Acc)
+                    when L =:= Label ->
+                           [{Uri, P} | Acc];
+                       (_Uri, _Broker, Acc) ->
+                           Acc
+                   end, [], Brokers) of
+        [] -> error;
+        [{_Uri, Params} | _] -> {ok, Params}
     end.
 
 parameter(Param) ->

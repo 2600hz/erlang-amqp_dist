@@ -31,6 +31,10 @@
         ,decode_frame/1
         ,max_payload_size/0
         ,safe_node_name/1
+        ,probe/1
+        ,channel/1
+        ,connection/1
+        ,phase/1
         ]).
 
 -ifdef(TEST).
@@ -119,6 +123,44 @@ log_termination(Reason, #{phase := Phase, action := Action, node := Node}) ->
 
 %% Handle the application initiated stop by just stopping this gen server
 %% @private
+%% C4 probe/1: developer/runtime visibility into the per-node channel,
+%% connection and phase. Deliberately a gen_server CALL (the caller
+%% blocks on the node's mailbox) so there is no race between reading
+%% the state and acting on it. Used by the C4 integration test to find
+%% and kill a live channel from inside the peer VM.
+-spec probe(pid()) -> map().
+probe(Pid) ->
+    gen_server:call(Pid, probe).
+
+-spec channel(pid()) -> pid().
+channel(Pid) ->
+    maps:get(channel, probe(Pid)).
+
+-spec connection(pid()) -> pid().
+connection(Pid) ->
+    maps:get(connection, probe(Pid)).
+
+-spec phase(pid()) -> atom().
+phase(Pid) ->
+    maps:get(phase, probe(Pid)).
+
+handle_call(probe, _From, State) ->
+    {reply, #{phase => maps:get(phase, State, unknown)
+             ,channel => maps:get(channel, State, undefined)
+             ,connection => maps:get(connection, State, undefined)
+             ,connection_label => maps:get(connection_label, State, undefined)
+             ,node => maps:get(node, State, unknown)
+             ,queue => maps:get(queue, State, undefined)
+             ,consumer_tag => maps:get(consumer_tag, State, undefined)
+             ,remote_queue => maps:get(remote_queue, State, undefined)
+             ,action => maps:get(action, State, undefined)
+             ,connected => case maps:get(phase, State, undefined) of
+                               connected -> true;
+                               _ -> false
+                           end
+             }
+     ,State};
+
 handle_call(stop, _From, State) ->
     {stop, normal, ok, State};
 
@@ -202,6 +244,15 @@ handle_cast({send, Data}, State) ->
     bump_stat(?POS_SENT, Size),
     {noreply, State};
 
+%% C4 (PLAN.md): recovery message, see c4_recover/1. The C4 entry
+%% points (server_cancel / basic.cancel / channel 'DOWN') all cast this
+%% so the gen_server is not re-entered from inside a handle_info.
+handle_cast(c4_recover, State) ->
+    case c4_recover(State) of
+        {noreply, NewState} -> {noreply, NewState};
+        {stop, Reason, NewState} -> {stop, Reason, NewState}
+    end;
+
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
@@ -220,8 +271,35 @@ handle_info({#'basic.return'{}, _}, State) ->
 handle_info(#'basic.consume_ok'{}, State) ->
     {noreply, State};
 
+%% C4 (PLAN.md): server-initiated consumer cancellation.
+%%
+%% amqp_client 4.2.1 delivers a broker-sent basic.cancel to
+%% amqp_direct_consumer:handle_server_cancel/2 as
+%%   {server_cancel, #'basic.cancel'{consumer_tag = Tag, nowait = _}}
+%% (amqp_channel.erl:763-764 forwards it synchronously and the channel
+%% STAYS ALIVE -- no exit). The pre-C4 code only matched the bare record
+%% (the client-initiated shape that stop_node/1 produces), so a server
+%% cancellation fell into the catch-all and the per-node queue data path
+%% went permanently silent while the node was still marked "connected"
+%% (C4: dangling connection; recovery then waits for net_tick_timeout).
+%%
+%% The server does not tell us which queue was cancelled, and the bare
+%% record (matched below) can mean either a client-initiated cancel (our
+%% own stop_node teardown -- but that path is always followed by
+%% basic.cancel_ok, which stops us) or an old-client server cancel.
+%% Either way the reliable recovery is to rebuild the channel, queue and
+%% consumer (c4_recover/1): the pre-C4 "ignore" answer is the bug.
+handle_info({server_cancel, #'basic.cancel'{} = Cancel}, State) ->
+    ?LOG_INFO("server cancelled consumer ~p => rebuilding channel/queue",
+              [Cancel]),
+    gen_server:cast(self(), c4_recover),
+    {noreply, State};
+
 %% @private
 handle_info(#'basic.cancel'{}, State) ->
+    ?LOG_INFO("consumer ~p cancelled => rebuilding channel/queue",
+              [maps:get(consumer_tag, State, undefined)]),
+    gen_server:cast(self(), c4_recover),
     {noreply, State};
 
 %% @private
@@ -304,10 +382,33 @@ handle_info({'DOWN', ReceiverRef, process, Receiver, _Info}
     ?LOG_INFO("receiver ~p went down => ~p", [Receiver, _Info]),
     {stop, normal, State};
 
-handle_info({'DOWN', ChannelRef, process, Channel, _Info}
+handle_info({'DOWN', ChannelRef, process, Channel, Reason}
            ,#{channel := Channel, channel_ref := ChannelRef} = State) ->
-    ?LOG_WARNING("channel ~p went down => ~p", [Channel, _Info]),
-    {noreply, State#{heartbeat => false}};
+    %% C4 (PLAN.md): a dead per-node channel used to leave the node
+    %% alive & "connected" with its data path silently gone. Every
+    %% channel loss (server soft error 4xx, queue deletion cascade,
+    %% client-side kill) is now treated as "rebuild the channel, queue
+    %% and consumer". The one exception is a channel that died BECAUSE
+    %% its connection is closing: amqp_client 4.2.1 sends every channel
+    %% {shutdown, {connection_closing, Reason}} when the connection
+    %% starts its close handshake (amqp_channel:handle_connection_closing
+    %% -> handle_shutdown), so the connection's own 'DOWN' handler is the
+    %% single teardown path there -- recovery must not fight a dying
+    %% connection. Verified: amqp_client 4.2.1 exits a soft-server-closed
+    %% channel with {shutdown, {server_initiated_close, Code, Text}} and
+    %% keeps the connection usable (OTP-expert grounded).
+    case Reason of
+        {shutdown, {connection_closing, _}} ->
+            ?LOG_INFO("channel ~p went down with connection closing (~p); "
+                      "letting the connection 'DOWN' handler stop the node",
+                      [Channel, Reason]),
+            {noreply, State};
+        _ ->
+            ?LOG_WARNING("channel ~p went down => ~p; rebuilding channel/queue",
+                         [Channel, Reason]),
+            gen_server:cast(self(), c4_recover),
+            {noreply, State}
+    end;
 
 handle_info({'DOWN', ConnectionRef, process, Connection, _Info}
            ,#{connection := Connection, connection_ref := ConnectionRef} = State) ->
@@ -642,6 +743,263 @@ queue_name(#{connection_label := undefined, node := Node, action := Action}) ->
     list_to_binary(["amqp_dist_node-", atom_to_list(node()), "-", atom_to_list(Action), "-", atom_to_list(Node), "-", pid_to_list(self())]);
 queue_name(#{connection_label := Label, node := Node, action := Action}) ->
     list_to_binary(["amqp_dist_node-", atom_to_list(Label), "-", atom_to_list(node()), "-", atom_to_list(Action), "-", atom_to_list(Node), "-", pid_to_list(self())]).
+
+%% C4 (PLAN.md): rebuild the per-node channel, queue and consumer after a
+%% channel/queue/consumer loss.
+%%
+%% Recovery strategy: open a WHOLE FRESH broker connection (not just a
+%% new channel on the surviving connection) and redeclare/reconsume the
+%% per-node queue on it. Grounding (amqp_client 4.2.1 / RabbitMQ 4.x,
+%% OTP-expert):
+%%  - a server soft channel close (404/405/406...) exits the channel
+%%    with {shutdown, {server_initiated_close, Code, Text}} and the
+%%    connection stays usable; the freed channel NUMBER is immediately
+%%    reused by open_channel/2
+%%  - an exclusive queue is owned by the CONNECTION pid, not the channel,
+%%    so any redeclare on a different (still-alive) connection gets 405
+%%    RESOURCE_LOCKED -- which is exactly why recovery first closes the
+%%    old connection AND waits for it to be fully gone before a new
+%%    connection redeclares the queue (c4_reopen: close -> 'DOWN' ->
+%%    retry loop; RabbitMQ deletes exclusive queues when the owning
+%%    connection terminates, which may lag the client-side close)
+%% A whole fresh connection is therefore the only reliable recovery, and
+%% it also restores the broker-side authentication context (tokens/
+%% credentials may have rotated while we were down).
+%%
+%% The per-node queue name is STABLE across recovery (queue_name/1 uses
+%% node()+action+peer, not the node or connection pid): the peer's
+%% amqp_dist_node keeps publishing to the queue name it learned during
+%% the handshake, so a recovered node MUST redeclare the very same name
+%% or the peer's outbound path dies (mandatory=true publish -> the
+%% peer's return_handler -> {amqp_closed,...} -> whole connection torn
+%% down). See queue_name/1.
+%%
+%% Design: all C4 entry points (server_cancel / basic.cancel /
+%% channel 'DOWN' / c4_recover cast) funnel here. Recovery is a
+%% self-healing attempt -- any failure is logged and becomes a
+%% {stop, {shutdown, c4_recover_failed, Reason}, State} so the
+%% dist controller is killed via its link (C4: we deliberately do NOT use
+%% {stop, normal, ...} on the loss path; ERTS tears the connection down
+%% when the controller/owner EXITS, and with this carrier a `normal`
+%% exit of amqp_dist_node is silently dropped by the non-trapping
+%% con_loop link -- the pre-C4 "alive but silent" state was exactly this
+%% trap, so even a failed recovery must fail LOUD, not normal).
+%%
+%% No active state is silently discarded: during the (synchronous)
+%% recovery the dist data plane is frozen (recv will not move), and any
+%% deliveries that arrive for the OLD channel are dropped by amqp_client
+%% itself when we abandon the old channel -- the data loss window is the
+%% same as a broker-side connection reset, which a socket carrier would
+%% also see. Handshake-phase nodes restart the whole connection through
+%% the ?PHASE watchdog/connect path; connected-phase nodes are rebuilt
+%% in place.
+c4_recover(#{connection := Connection,
+             connection_label := Label,
+             node := Node,
+             queue := OldQueue,
+             action := Action} = State) ->
+    case c4_reopen(Connection, Label, Node, OldQueue, Action) of
+        {ok, NewState} ->
+            ?LOG_INFO("rebuilt channel/queue for ~s (action ~s)",
+                      [Node, Action]),
+            {noreply, c4_swap(NewState, State)};
+        {error, Reason} ->
+            ?LOG_WARNING("channel/queue recovery failed for ~s (~s) => ~p; "
+                         "stopping node (connection ~p)", [Node, Action, Reason, Connection]),
+            {stop, {shutdown, {c4_recover_failed, Reason}}, State}
+    end;
+c4_recover(State = #{phase := init, caller := Caller}) ->
+    %% init phase: the connect confirmation can never have been queued;
+    %% the caller (do_setup) is waiting on us -- fail it cleanly.
+    ?LOG_WARNING("channel lost during init for ~s; failing setup",
+                 [maps:get(node, State, unknown)]),
+    catch gen_server:reply(Caller, {error, c4_channel_lost}),
+    {stop, {shutdown, {c4_recover_failed, init_phase}}, State};
+c4_recover(State) ->
+    ?LOG_WARNING("channel lost before AMQP setup completed; stopping node"),
+    {stop, {shutdown, {c4_recover_failed, no_channel}}, State}.
+
+%% Reopen a channel on a FRESH broker connection and redeclare/recreate
+%% the per-node queue + consumer. Returns {ok, NewState} or {error, R}.
+%%
+%% C4: the old connection must be FULLY gone before the new one redeclares
+%% the exclusive queue. RabbitMQ deletes an exclusive queue only when the
+%% OWNING CONNECTION actually terminates (rabbit_amqqueue_common:
+%% delete_exclusive on connection close -- broker-side process teardown
+%% can lag the client observing the close by a moment). The new
+%% connection's declare races that deletion; if it wins, the broker
+%% returns 405 RESOURCE_LOCKED and the NEW channel dies too
+%% ({shutdown,{server_initiated_close,405,_}} -- observed in the C4 test
+%% and grounded in rabbit_amqqueue.erl exclusive-owner checks). So we
+%% wait for the old connection 'DOWN' (confirming ERTS side is gone),
+%% then retry the whole reopen (new connection + declare + consume) on
+%% 405 for a bounded number of attempts, with a settle poll between.
+c4_reopen(Connection, Label, Node, OldQueue, Action) ->
+    try amqp_connection:close(Connection)
+    catch _:_ -> ok
+    end,
+    wait_down(Connection, 5000, 100),
+    c4_reopen_retry(Label, Node, OldQueue, Action, _AttemptsRemaining = 5).
+
+%% NOTE on return shape: start_amqp/1 already returns {ok, Map} (or
+%% {error, _}), so the success path here must return that value as-is --
+%% wrapping it (e.g. {ok, start_amqp(...)}) produces {ok, {ok, Map}} and
+%% c4_swap/2 crashes on maps:merge(badmap). C4 regression caught by the
+%% t9_recovery integration test.
+c4_reopen_retry(_Label, _Node, _OldQueue, _Action, 0) ->
+    {error, exclusive_queue_reopen_exhausted};
+c4_reopen_retry(Label, Node, OldQueue, Action, AttemptsRemaining) ->
+    case start_connection(Label) of
+        {ok, NewConnection} ->
+            CMon = erlang:monitor(process, NewConnection),
+            Result =
+                try
+                    State0 = #{connection => NewConnection
+                              ,connection_label => Label
+                              ,node => Node
+                              ,remote_queue => OldQueue
+                              ,action => Action
+                              ,phase => connected
+                              },
+                    start_amqp(State0)
+                catch
+                    Class:Reason ->
+                        {error, {setup_failed, Class, Reason}}
+                end,
+            case Result of
+                {ok, _} = Ok ->
+                    erlang:demonitor(CMon, [flush]),
+                    Ok;
+                {error, _} = Err ->
+                    case reopen_405_retryable(Err)
+                        andalso AttemptsRemaining > 1 of
+                        true ->
+                            ?LOG_WARNING("c4_reopen: exclusive queue still "
+                                         "locked by old connection teardown; "
+                                         "retrying (~p attempts left)",
+                                         [AttemptsRemaining - 1]),
+                            erlang:demonitor(CMon, [flush]),
+                            catch amqp_connection:close(NewConnection),
+                            timer:sleep(500),
+                            c4_reopen_retry(Label, Node, OldQueue, Action,
+                                            AttemptsRemaining - 1);
+                        false ->
+                            erlang:demonitor(CMon, [flush]),
+                            catch amqp_connection:close(NewConnection),
+                            Err
+                    end
+            end;
+        {error, Reason} ->
+            {error, {connection_start_failed, Reason}}
+    end.
+
+%% C4: errors that mean the current attempt failed because the OLD
+%% connection's exclusive queue was still held (405 RESOURCE_LOCKED) --
+%% the only retryable reopen failure. The error term can carry the 405
+%% in several nested shapes depending on how the channel close surfaced:
+%% start_amqp folds every exception to {error, Exception}; a pending
+%% amqp_channel:call on a server-closed channel raises an exit whose
+%% reason is {{shutdown,{server_initiated_close,405,_}},
+%%             {gen_server,call,Args}} (gen_server:call exit wrapping) or
+%% {shutdown,{server_initiated_close,405,_}} (channel exit already
+%% propagated), either of which lands in {error,{setup_failed,exit,...}}.
+%% Search the whole subtree so no harmless wrap defeats the retry.
+reopen_405_retryable(Err) ->
+    contains_405(Err).
+
+contains_405({server_initiated_close, 405, _}) -> true;
+contains_405(T) when is_tuple(T) ->
+    lists:any(fun contains_405/1, tuple_to_list(T));
+contains_405(L) when is_list(L) ->
+    lists:any(fun contains_405/1, L);
+contains_405(_) ->
+    false.
+
+%% C4: wait for a monitored process to be observed down (or timeout),
+%% so the broker-side teardown of its exclusive queues has had a chance
+%% to complete before a new connection redeclares them.
+wait_down(Pid, Timeout, _Tick) when Timeout =< 0 ->
+    ?LOG_WARNING("c4_reopen: old connection ~p not observed down in time; "
+                 "proceeding anyway", [Pid]),
+    ok;
+wait_down(Pid, Timeout, Tick) ->
+    MRef = erlang:monitor(process, Pid),
+    receive
+        {'DOWN', MRef, process, Pid, _Info} -> ok
+    after Tick ->
+            erlang:demonitor(MRef, [flush]),
+            case is_process_alive(Pid) of
+                true -> wait_down(Pid, Timeout - Tick, Tick);
+                false -> ok
+            end
+    end.
+
+start_connection(Label) ->
+    case c4_connection_params(Label) of
+        {ok, Params} ->
+            catch amqp_connection:start(Params);
+        Error ->
+            Error
+    end.
+
+c4_connection_params(undefined) ->
+    case application:get_env(amqp_dist, connections) of
+        {ok, [Uri | _]} -> c4_params_from_uri(Uri);
+        _ -> {error, no_connection_uri}
+    end;
+c4_connection_params(Label) ->
+    case acceptor_broker_params(Label) of
+        {ok, Params} -> {ok, Params};
+        _ ->
+            case application:get_env(amqp_dist, connections) of
+                {ok, [Uri | _]} -> c4_params_from_uri(Uri);
+                _ -> {error, no_connection_uri}
+            end
+    end.
+
+c4_params_from_uri(Uri) ->
+    try amqp_uri:parse(Uri) of
+        {ok, Params} -> {ok, Params};
+        Error -> Error
+    catch
+        _:_ -> {error, invalid_uri}
+    end.
+
+%% The acceptor keeps the original (decrypted) amqp_params in its
+%% connections state under the URI; the node only learned the
+%% connection pid + label at start/5. Ask the acceptor for the params so
+%% a labelled deployment (acceptor owns the credentials) recovers with
+%% the SAME credentials the acceptor is using.
+-define(C4_ACCEPTOR_TIMEOUT, 5000).
+%% ^ C4: worker gen_server's call timeout when asking the acceptor for
+%% the broker connection params (ms). The acceptor is on the same
+%% broker, so 5 s is generous for a label lookup.
+
+acceptor_broker_params(Label) ->
+    case whereis(amqp_dist_acceptor) of
+        Pid when is_pid(Pid) ->
+            case catch gen_server:call(Pid, {broker_params, Label},
+                                       ?C4_ACCEPTOR_TIMEOUT) of
+                {ok, Params} -> {ok, Params};
+                _ -> {error, unknown_label}
+            end;
+        _ ->
+            {error, no_acceptor}
+    end.
+
+%% C4 swap: merge the freshly rebuilt channel/queue into the dist-facing
+%% state. The receiver/controller were registered against the OLD
+%% channel's data path, but they are process pids wired through the dist
+%% handle, not channel-bound -- preserving them keeps the ERTS dist
+%% connection (and the {data, ...} flow) alive across the recovery.
+c4_swap(NewState, OldState) ->
+    KeepKeys = [caller, controller, controller_ref, receiver, receiver_ref,
+                data],
+    NewState1 = maps:merge(NewState, maps:with(KeepKeys, OldState)),
+    %% The recovered resource set is always connected-capable; force the
+    %% phase so the deliver clauses route to Receiver again. NewState
+    %% came from start_amqp with phase => connected already; keep it.
+    NewState1#{phase => connected}.
 
 declare_queue(State = #{channel := Channel}) ->
     #'queue.declare_ok'{queue = Q} = amqp_channel:call(Channel, queue_declare_cmd(State)),

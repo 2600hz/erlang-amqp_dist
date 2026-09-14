@@ -24,6 +24,8 @@
 %%   t7_reconnect                C3: same-name peer restart re-discovered
 %%   t8_security                 C2: hostile pre-auth frames do not crash the
 %%                                  acceptor / intern atoms
+%%   t9_recovery                 C4: per-node channel loss -> channel/queue
+%%                                  rebuilt in place, data path survives
 -module(amqp_dist_SUITE).
 -compile(export_all).
 -compile(nowarn_export_all).
@@ -71,6 +73,7 @@ all() ->
     ,t6_selfheal
     ,t7_reconnect
     ,t8_security
+    ,t9_recovery
     ].
 
 suite() ->
@@ -796,6 +799,59 @@ t8_security(Config) ->
         end
     after
         kill_peers([PO])
+    end.
+
+%% ------------------------------------------------------------------
+%% C4 - t9_recovery: killing the per-node AMQP channel must not leave the
+%% data path silently dead; the node rebuilds channel+queue+consumer in
+%% place while the ERTS dist connection stays up.
+%%
+%% Flow (single observer peer, role t9_channel_kill):
+%%   1. observer connects to a "friend" peer (mutual discovery);
+%%   2. the observer's role finds its amqp_dist_node for the friend,
+%%      snapshots channel+connection via probe/1, and exit(kill)s the
+%%      channel (a hard channel loss with the connection still alive);
+%%   3. c4_recover/1 must reopen a fresh broker connection, redeclare and
+%%      reconsume the per-node queue, swap the new channel into the
+%%      dist-facing state, and preserve receiver/controller;
+%%   4. assertions: node process alive, phase back to connected, new
+%%      channel pid (rebuilt), connection changed (fresh), friend still
+%%      in nodes(), and rpc still round-trips to the friend after a
+%%      settle. The old channel must NOT be reused.
+%% The friend peer (t4_idle) is also up so the observer's discovery
+%% heartbeat keeps the acceptor path warm during recovery.
+%% ------------------------------------------------------------------
+t9_recovery(Config) ->
+    {FriendName, FriendRes} = peer_name(Config, "c4f"),
+    {ObName, ObRes} = peer_name(Config, "c4o"),
+    {PF, _, _} = start_peer(Config, FriendName, "t4_idle", ["60000"],
+                            cfg(Config, default), FriendRes),
+    try
+        timer:sleep(2000),
+        {PO, Log, _} = start_peer(Config, ObName, "t9_channel_kill",
+                                  [FriendName, integer_to_list(?SETTIME)],
+                                  cfg(Config, default), ObRes),
+        try
+            Map = assert_ok_result(wait_result(ObRes, ?RESULT_TIMEOUT), [Log]),
+            ct:log("t9_recovery: ~p", [Map]),
+            %% C4: the node must have recovered in place, not died.
+            true = maps:get(node_alive_after, Map),
+            true = maps:get(peer_still_in_nodes, Map),
+            %% The rebuilt channel is a NEW channel on a NEW connection.
+            true = maps:get(channel_rebuilt, Map),
+            true = maps:get(connection_changed, Map),
+            %% Back to connected phase after the swap; rpc flows again.
+            %% rpc:call(Friend, erlang, node, []) returns the FRIEND's
+            %% node name (we probe the friend from the observer VM).
+            true = maps:get(phase_after, Map) =:= connected,
+            true = maps:get(rpc_after, Map) =:= list_to_atom(FriendName),
+            ct:log("t9_recovery: channel loss recovered; data path survived", []),
+            ok
+        after
+            kill_peers([PO])
+        end
+    after
+        kill_peers([PF])
     end.
 
 %% ------------------------------------------------------------------

@@ -666,6 +666,89 @@ do_role("t4_idle", [WaitMs]) ->
     #{nodes => erlang:nodes(), still_alive => true};
 
 %% ------------------------------------------------------------------
+%% t9_channel_kill PeerNode WaitMs
+%%
+%% C4: per-node AMQP channel-loss recovery. Wait until the connection
+%% to Peer is up, find the amqp_dist_node gen_server for that peer,
+%% snapshot its channel+queue via amqp_dist_node:probe/1, then force a
+%% SERVER-INITIATED channel.close (406 PRECONDITION_FAILED) by
+%% re-declaring the node's exclusive queue with incompatible args. This
+%% is the faithful hard channel-loss shape: the server closes the
+%% channel cleanly ({shutdown,{server_initiated_close,406,_}}) and the
+%% CONNECTION stays alive. The node's channel-'DOWN' handler must
+%% rebuild channel+queue+consumer in place (c4_recover/1) while the ERTS
+%% dist data plane survives: node process alive, peer still in nodes(),
+%% phase back to connected, new channel/connection, rpc still flows.
+%% ------------------------------------------------------------------
+do_role("t9_channel_kill", [PeerAtom, WaitMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    WaitMsN = list_to_integer(WaitMs),
+    {ok, _} = wait_until(fun() ->
+                                 case lists:member(Peer, erlang:nodes())
+                                     andalso amqp_dist:is_up(Peer) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, erlang:min(WaitMsN, 20000), 500),
+    RpcBefore = rpc_retry(fun() -> rpc:call(Peer, erlang, node, [], 5000) end, 5),
+    NodePids = [P || P <- erlang:processes(),
+                     is_process_alive(P),
+                     P =/= self(),
+                     is_amqp_dist_node(P)],
+    PeerNode0 = [P || P <- NodePids,
+                      maps:get(node, safe_probe(P), undefined) =:= Peer],
+    PeerNode = case PeerNode0 of
+                   [P] -> P;
+                   [] ->
+                       erlang:error({c4_no_dist_node_for_peer, Peer, erlang:nodes()});
+                   _Many ->
+                       %% more than one node process for this peer (this
+                       %% carrier can stack one per direction); record and
+                       %% take the first -- they share the loss semantics.
+                       hd(PeerNode0)
+               end,
+    Before = safe_probe(PeerNode),
+    OldChannel = maps:get(channel, Before),
+    OldConn = maps:get(connection, Before),
+    Queue = maps:get(queue, Before),
+    %% Force a 406: re-declare the node's exclusive queue (declared
+    %% durable=false/auto_delete=true) with durable=true. The server
+    %% sends channel.close 406; the channel exits cleanly; the broker
+    %% connection stays up. Whether amqp_channel:call returns an error
+    %% or exits the caller, the channel death is what matters.
+    catch amqp_channel:call(OldChannel,
+                            #'queue.declare'{queue = Queue, durable = true}),
+    timer:sleep(500),
+    %% Wait for the rebuild: a NEW channel (different pid), and the node
+    %% back to connected phase after c4_reopen+c4_swap.
+    {ok, Rebuilt} = wait_until(
+                      fun() ->
+                              P0 = safe_probe(PeerNode),
+                              case maps:get(channel, P0, undefined) of
+                                  C when is_pid(C), C =/= OldChannel ->
+                                      {done, P0};
+                                  _ ->
+                                      pending
+                              end
+                      end, erlang:min(WaitMsN, 20000), 250),
+    timer:sleep(250),
+    #{peer => Peer
+     ,node_pid => erlang:pid_to_list(PeerNode)
+     ,rpc_before => sanitize(RpcBefore)
+     ,phase_before => maps:get(phase, Before, unknown)
+     ,old_channel => erlang:pid_to_list(OldChannel)
+     ,old_connection => erlang:pid_to_list(OldConn)
+     ,new_channel => erlang:pid_to_list(maps:get(channel, Rebuilt, undefined))
+     ,new_connection => {sanitized_connection, erlang:pid_to_list(maps:get(connection, Rebuilt, undefined))}
+     ,phase_after => maps:get(phase, Rebuilt, unknown)
+     ,channel_rebuilt => maps:get(channel, Rebuilt, undefined) =/= OldChannel
+     ,node_alive_after => erlang:is_process_alive(PeerNode)
+     ,peer_still_in_nodes => lists:member(Peer, erlang:nodes())
+     ,connection_changed => maps:get(connection, Rebuilt, undefined) =/= OldConn
+     ,rpc_after => sanitize(rpc_retry(fun() -> rpc:call(Peer, erlang, node, [], 5000) end, 8))
+     };
+
+%% ------------------------------------------------------------------
 %% t5_introspect WaitMs
 %%
 %% Find the dist controller/input/tick-handler processes of the
@@ -834,6 +917,34 @@ is_dist_related(P) ->
     catch
         _:_ -> false
     end.
+
+%% C4: true for processes whose $initial_call dictionary entry is
+%% amqp_dist_node:init/1 (the per-connection dist node gen_server).
+%% process_info initial_call for a gen_server started by proc_lib shows
+%% proc_lib:init_p/5; the $initial_call dictionary entry is what the
+%% t5_introspect role also uses.
+is_amqp_dist_node(P) ->
+    try
+        {dictionary, Dict} = erlang:process_info(P, dictionary),
+        {'$initial_call', {amqp_dist_node, init, 1}} =:= lists:keyfind('$initial_call', 1, Dict)
+    catch
+        _:_ -> false
+    end.
+
+%% C4: probe an amqp_dist_node process, never letting a dead/mid-rebuild
+%% node crash the role. probe/1 is a gen_server call on the node's
+%% mailbox, so a channel that is between states returns whatever the
+%% node currently has (channel may be undefined while rebuild is in
+%% progress); that is the shape the t9_channel_kill wait is built on.
+safe_probe(P) when is_pid(P) ->
+    try amqp_dist_node:probe(P) of
+        M when is_map(M) -> M;
+        _ -> #{}
+    catch
+        _:_ -> #{}
+    end;
+safe_probe(_) ->
+    #{}.
 
 init_call(P) ->
     case erlang:process_info(P, initial_call) of
