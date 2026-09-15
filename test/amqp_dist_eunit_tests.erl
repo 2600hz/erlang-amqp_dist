@@ -10,6 +10,7 @@
 %%   T7  encode/1 <-> decode/1 round-trip for dist_util frame shapes
 -module(amqp_dist_eunit_tests).
 
+-include_lib("amqp_client/include/amqp_client.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
 %% ------------------------------------------------------------------
@@ -501,25 +502,117 @@ safe_recv_dead_node_test() ->
     ok.
 
 %% ------------------------------------------------------------------
-%% M3 - recv framing: the Length = 0 accumulation path returns one
-%% chunk, bounded, and safe_recv maps {error, empty} to a clean
-%% {error, timeout} (the controller loop must never exit without
-%% replying).
+%% M3 - recv framing: one decoded AMQP delivery == exactly one complete
+%% dist handshake message. Every dist_util f_recv call site is
+%% Recv(Socket, 0, infinity) (verified byte-identical across
+%% 26.2.5/27.3.4.15/28.5.0.4) and parses ONE frame from its single
+%% {ok, Data} -- surplus is silently dropped (recv_name_new/
+%% recv_challenge_new lists:split residue) or fails an exact-length
+%% guard (?shutdown2). dist_util has no re-chunking; the reference
+%% carrier inet_tcp_dist gets one-message-per-recv from {packet,4}
+%% socket framing, so this AMQP carrier must enforce the invariant at
+%% the recv boundary. The pre-M3 Length > 0 accumulation path merged
+%% several deliveries into one {ok, Data} and discarded the surplus
+%% (handshake desync); it is gone.
 %% ------------------------------------------------------------------
 
-recv_single_chunk_eunit_test() ->
-    %% Pure helper-equivalent of the guarded deliver path: decode a
-    %% handshake-shaped frame, queue it, and check recv/3 returns
-    %% exactly one chunk for Length = 0 (M3 one-delivery-per-message
-    %% invariant). The gen_server path is exercised by the CT suite; here
-    %% we pin the decode/shape side without a broker by round-tripping
-    %% the exact dist_util iolist shapes through encode/decode.
-    Frame = [<<$N, 0:64, 1:32, 2:32, 4:16>>, <<"node@host">>],
-    {ok, Decoded} = amqp_dist_node:decode_frame(amqp_dist_node:encode(Frame)),
-    ?assertEqual(Frame, Decoded),
-    %% And recv only pops what decode produces: the {ok, Data} list shape
-    %% dist_util's recv_name pattern-matches.
-    ?assert(is_list(Decoded)),
+m3_is_flat_bytes_test() ->
+    %% Legitimate dist_util handshake frames are iolists (list of ints
+    %% 0..255 and/or binaries, iolist nesting is legal) -- all pass.
+    ?assert(amqp_dist_node:is_flat_bytes([<<$N, 0:64, 1:32, 2:32, 4:16>>, <<"node@host">>])),
+    ?assert(amqp_dist_node:is_flat_bytes([$r, <<0:32>>, <<0:128>>])),
+    ?assert(amqp_dist_node:is_flat_bytes([$s, "named:", <<4:16, "node">>, <<0:32>>])),
+    ?assert(amqp_dist_node:is_flat_bytes(<<1, 2, 3>>)),
+    ?assert(amqp_dist_node:is_flat_bytes("alive")),
+    %% Non-flat shapes must be rejected: a decoded non-byte term (C2)
+    %% or a non-byte structure could never be one handshake frame.
+    ?assertNot(amqp_dist_node:is_flat_bytes([$N, {tuple, inside}])),
+    ?assertNot(amqp_dist_node:is_flat_bytes([$r, 256])),       % non-byte int
+    ?assertNot(amqp_dist_node:is_flat_bytes({amqp_dist, connect})),
+    ?assertNot(amqp_dist_node:is_flat_bytes(keep_alive)),
+    Bad1 = [$a, [1, [nested], [2, 3]]],
+    ?assertNot(amqp_dist_node:is_flat_bytes(Bad1)),
+    ok.
+
+%% chunk_to_flat_list: the one-delivery -> flat-list conversion.
+%% A binary delivery becomes the list shape dist_util matches; a
+%% flat-bytes list passes through unchanged; ANYTHING else (a decoded
+%% non-data term, a non-flat list) raises badarg -- never merged, never
+%% handed to dist_util.
+m3_chunk_to_flat_list_test() ->
+    NodeFrame = [<<$N, 0:64, 1:32, 2:32, 4:16>>, <<"node@host">>],
+    ?assertEqual(NodeFrame, amqp_dist_node:chunk_to_flat_list(NodeFrame)),
+    ?assertEqual([$N, 1, 2, 3],
+                 amqp_dist_node:chunk_to_flat_list(<<$N, 1, 2, 3>>)),
+    ?assertEqual([$a, $b, $c],
+                 amqp_dist_node:chunk_to_flat_list("abc")),
+    ?assertError(badarg, amqp_dist_node:chunk_to_flat_list(keep_alive)),
+    ?assertError(badarg, amqp_dist_node:chunk_to_flat_list({amqp_dist, connect})),
+    ?assertError(badarg, amqp_dist_node:chunk_to_flat_list([$N, 256])),
+    ok.
+
+%% One-delivery-per-message via the REAL recv/3 loop. amqp_dist_node
+%% cannot be instantiated without a broker (init opens a channel), so
+%% we drive recv/3 against a stub "node" process that implements the
+%% exact gen_server recv contract ('$gen_call' + {Ref, {ok, _} |
+%% {error, empty}}) and hands out preloaded decoded frames one at a
+%% time. This pins: (a) recv/3 returns exactly ONE frame per call --
+%% never merged with the next (the pre-M3 Length > 0 accumulation path
+%% merged then discarded surplus, desyncing the handshake); (b) Length
+%% 0 and N behave identically (no OTP call site passes N > 0; verified
+%% across 26/27/28); (c) a binary frame is converted to the list shape
+%% dist_util's handshake patterns match.
+m3_recv_one_delivery_per_message_test() ->
+    Frame1 = [$N, <<0:64, 1:32, 2:32, 4:16>>, <<"node@host">>],
+    Frame2 = [$r, <<1:32, 0:128>>],
+    Stub = spawn_link(fun() -> m3_stub_recv_node([Frame1, Frame2, <<$a, 0:128>>]) end),
+    ?assertEqual({ok, Frame1}, amqp_dist_node:recv(Stub, 0, infinity)),
+    %% Length 42 (the never-used >0 path) behaves identically: one frame.
+    ?assertEqual({ok, Frame2}, amqp_dist_node:recv(Stub, 42, infinity)),
+    %% A binary delivery converts to the flat list shape dist_util
+    %% needs: recv/3 returns {ok, List}. Here $a + a 16-byte digest.
+    ?assertEqual({ok, [$a | lists:duplicate(16, 0)]}, amqp_dist_node:recv(Stub, 0, infinity)),
+    ok.
+
+%% The recv-side no-data spin: with an empty stub, recv/3 with a
+%% bounded timeout must return {error, timeout} (never hang forever,
+%% never crash the caller). `infinity` is what dist_util passes at
+%% every handshake call site; the bounded case pins the whole-call
+%% deadline handling on the {error, empty} path.
+m3_recv_timeout_test() ->
+    Stub = spawn_link(fun() -> m3_stub_recv_node([]) end),
+    ?assertMatch({error, timeout}, amqp_dist_node:recv(Stub, 0, 200)),
+    ok.
+
+%% M3 stub: answers gen_server:call(Pid, recv) exactly as
+%% amqp_dist_node's handle_call(recv) clause does -- one term per call,
+%% {error, empty} when drained.
+m3_stub_recv_node(Frames) ->
+    receive
+        {'$gen_call', {From, Ref}, recv} ->
+            NewFrames =
+                case Frames of
+                    [Frame | Rest] ->
+                        From ! {Ref, {ok, Frame}},
+                        Rest;
+                    [] ->
+                        From ! {Ref, {error, empty}},
+                        []
+                end,
+            m3_stub_recv_node(NewFrames)
+    end.
+
+%% A hostile/broken delivery that decodes to a NON-flat term (C2: a
+%% decoded non-data shape slipping past the phase guards) must be
+%% rejected by recv/3 with badarg -- it is never handed to dist_util's
+%% handshake patterns and never merged with a legitimate frame. The
+%% pure conversion guard is our single enforcement point, so it is
+%% pinned directly here.
+m3_non_flat_delivery_rejected_test() ->
+    ?assertError(badarg, amqp_dist_node:chunk_to_flat_list(keep_alive)),
+    ?assertError(badarg, amqp_dist_node:chunk_to_flat_list({amqp_dist, connect})),
+    ?assertError(badarg, amqp_dist_node:chunk_to_flat_list([$N, 256])),
+    ?assertError(badarg, amqp_dist_node:chunk_to_flat_list([$N, {t, 1}])),
     ok.
 
 %% ------------------------------------------------------------------

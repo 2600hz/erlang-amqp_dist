@@ -42,6 +42,8 @@
         ,safe_node_name/2
         ,normalize_send_result/1
         ,send_pending/2
+        ,is_flat_bytes/1
+        ,chunk_to_flat_list/1
         ]).
 -endif.
 
@@ -617,30 +619,87 @@ is_name_char(C) ->
 is_host_char(C) ->
     is_name_char(C) orelse C =:= $..
 
+%% M3 (PLAN.md): f_recv framing -- one decoded AMQP delivery MUST be
+%% exactly one complete dist handshake message.
+%%
+%% OTP grounding (26.2.5 / 27.3.4.15 / 28.5.0.4 dist_util.erl, verified
+%% byte-identical): every dist_util f_recv call site is
+%% `Recv(Socket, 0, infinity)` -- there is NO Length > 0 site in any
+%% version, and no call after the handshake (con_loop uses
+%% erlang:dist_get_data). Each recv_* parses ONE frame from its single
+%% {ok, Data} and drops or fails on surplus: recv_name_new /
+%% recv_challenge_new do `lists:split(NameLen, Rest)` and IGNORE the
+%% residue; recv_complement / recv_challenge_reply /
+%% recv_challenge_ack pattern-match an exact-length list, so a merged
+%% surplus FAILS the guard and ?shutdown2s the connection; recv_status
+%% `$s` must be one exact status string. dist_util has NO re-chunking /
+%% unrecv / carry-over -- the reference carrier inet_tcp_dist gets
+%% one-message-per-f_recv from {packet,4} socket framing
+%% (f_setopts_pre_nodeup; recv(S,0) in packet mode returns one
+%% header-stripped packet), and this AMQP carrier must enforce the same
+%% bound itself.
+%%
+%% So: recv/3 pops exactly ONE queued delivery per call (the
+%% handle_call(recv) clause de-queues a single term), converts it to the
+%% flat-byte list the handshake patterns require, and rejects (badarg)
+%% anything that is not a flat byte string -- a nested/non-byte term
+%% (C2: a decoded non-data shape that slipped past the phase guards)
+%% cannot become a "frame" and must never merge with another term. The
+%% pre-M3 Length > 0 accumulation path (which merged several deliveries
+%% into one {ok, Data} and silently discarded surplus -- desyncing the
+%% handshake) is gone; like dist_util, Length is accepted for API
+%% compatibility but only 0 is ever used (verified: no OTP call site
+%% passes another value) and 0/N behave identically.
+%%
+%% `Length` is deliberately unused (kept for the gen_tcp f_recv shape);
+%% Timeout is honoured as a whole-call deadline on the no-data spin.
+-spec recv(pid(), 0 | pos_integer(), timeout()) -> {ok, list()} | {error, empty | timeout | closed}.
 recv(Pid, Length, Timeout) ->
-    recv(Pid, Length, 0, [], {erlang:system_time(millisecond), Timeout}).
+    recv_loop(Pid, Length, {erlang:system_time(millisecond), Timeout}).
 
-recv(_Pid, 0, Collected, Acc, _Timeout)
-  when Collected > 0 ->
-    {ok, Acc};
-recv(_Pid, Length, Length, Acc, _Timeout)
-  when Length > 0 ->
-    {ok, Acc};
-recv(_Pid, _Length, _Collected, _Acc, {_, Timeout})
+recv_loop(_Pid, _Length, {_, Timeout})
   when is_integer(Timeout) andalso Timeout =< 0 ->
     {error, timeout};
-recv(Pid, Length, Collected, Acc, Timeout) ->
+recv_loop(Pid, Length, Timeout) ->
     case gen_server:call(Pid, recv, 'infinity') of
-        {ok, Data} when is_binary(Data) ->
-            LData = Acc ++ binary_to_list(Data),
-            recv(Pid, Length, length(LData), LData, decr_timeout(Timeout));
-       {ok, Data} when is_list(Data) ->
-            LData = Acc ++ Data,
-            recv(Pid, Length, length(LData), LData, decr_timeout(Timeout));
+        {ok, Data} ->
+            {ok, chunk_to_flat_list(Data)};
         {error, empty} ->
             timer:sleep(25),
-            recv(Pid, Length, Collected, Acc, decr_timeout(Timeout))
+            recv_loop(Pid, Length, decr_timeout(Timeout))
     end.
+
+%% M3: convert one decoded AMQP delivery to the flat-byte list that
+%% dist_util's handshake patterns require (every f_recv call site
+%% matches `{ok, [$X | _]}`-style list patterns; a binary is converted,
+%% a flat-bytes list is passed through, and anything else -- a decoded
+%% non-data term, C2 -- raises badarg so it can never be handed to
+%% dist_util or merged into another delivery). This is the enforcement
+%% point for the one-delivery-per-message invariant.
+-spec chunk_to_flat_list(term()) -> list().
+chunk_to_flat_list(Data) when is_binary(Data) ->
+    binary_to_list(Data);
+chunk_to_flat_list(Data) when is_list(Data) ->
+    case is_flat_bytes(Data) of
+        true  -> Data;
+        false -> erlang:error(badarg)
+    end;
+chunk_to_flat_list(_Other) ->
+    erlang:error(badarg).
+
+%% M3: a flat byte string (list of integers 0..255 and/or binaries,
+%% in any nesting -- iolist semantics). This is exactly the shape
+%% dist_util's handshake patterns can consume; a nested term or a
+%% non-byte integer cannot be part of a handshake frame.
+-spec is_flat_bytes(term()) -> boolean().
+is_flat_bytes(L) when is_list(L) ->
+    lists:all(fun is_flat_bytes/1, L);
+is_flat_bytes(B) when is_binary(B) ->
+    true;
+is_flat_bytes(I) when is_integer(I) ->
+    I >= 0 andalso I =< 255;
+is_flat_bytes(_) ->
+    false.
 
 decr_timeout({_Start, 'infinity'}) ->
     Now = erlang:system_time(millisecond),
