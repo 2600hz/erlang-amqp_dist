@@ -38,8 +38,19 @@ is normalized to `ok | {error,_}` at the node and guarded at the controller loop
 `dist_util:to_port/3` can never see a bare `blocked`/`closing` or a dead-node crash;
 EUnit 60/60, CT 15/15). See the M1 section and "Phase 5 status (M1)" below.
 
-Next fix: **M3** (recv framing — one-delivery-per-message is load-bearing and
-unenforced; M2 is mostly landed by the M1 send-path normalization, M4/M5 stay open).
+**Phase 6 — M3 is complete and green on OTP 26/27/28** (the f_recv
+one-delivery-per-message invariant is now enforced at the recv boundary: recv pops
+exactly ONE decoded delivery per call, converts it to the flat-byte list dist_util's
+handshake patterns require, and fails closed on any non-flat term; the pre-M3
+`Length > 0` accumulation path that merged-and-discarded surplus frames is gone;
+EUnit 64/64, CT 15/15). See the M3 section, "M3 fix approach (Phase 6)" and
+"Phase 6 status (M3)" below.
+
+Next fix: **M2** (send framing is *mostly* landed by the M1 send-path normalization —
+`safe_send/2` accepts iolists and bare binaries; what remains is the data-plane output
+loop's direct binary pass-through, which is correct by construction and pinned by the
+T7 EUnit tripwire) and then **M4/M5** (other_version dead weight, missing `address/0` /
+constant `Creation`), which stay open.
 
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
@@ -63,7 +74,7 @@ Legend:
 | C4 | C | node channel recovery | dead per-node channel/queue (basic.cancel / channel DOWN) → dangling connection, no re-creation — **fixed (Phase 4), green 26/27/28** |
 | M1 | M | dist_util `f_send` contract | send path can return non-`ok`/`{error,_}` values → `case_clause` mid-handshake — **fixed (Phase 5), green 26/27/28** |
 | M2 | M | send framing | `list_to_binary(Packet)` is only accidentally safe; f_send may be given a bare binary — **send-path normalization landed with M1 (Phase 5)** |
-| M3 | M | recv framing | one-delivery-per-message assumption is load-bearing and unenforced |
+| M3 | M | recv framing | one-delivery-per-message assumption is load-bearing and unenforced — **fixed (Phase 6, commit `dd92985`), green 26/27/28** |
 | M4 | M | `other_version` | hardcoded `5` is dead weight (field never read by dist_util) |
 | M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity |
 | m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime |
@@ -720,6 +731,12 @@ Caveats / things to validate:
 
 ## M3 — one-delivery-per-handshake-message assumption is unenforced
 
+> **Phase 6 status: fixed.** One decoded AMQP delivery is now enforced to
+> be exactly one complete dist handshake message at the `recv` boundary;
+> see "M3 fix approach (Phase 6)" and "Phase 6 status (M3)" below. The
+> write-up above (where the problem lives, why it matters) stays as
+> history; the fix approach section supersedes the open caveats.
+
 Where to look:
 
 - `src/amqp_dist_node.erl` `recv/5` (~line 309): pops **one** queued term per
@@ -740,15 +757,87 @@ Why it matters:
 - The `Length > 0` accumulation path (which is the dangerous one) is dead code on
   OTP 26+ but present and untested.
 
-Caveats / things to validate:
+### M3 fix approach (Phase 6)
 
-- Decide whether to enforce "return exactly one chunk" semantics explicitly, or add
-  framing/validation that a returned chunk is a flat byte-string of a whole message.
-- `{ok, Data}` clauses only match list or binary; anything else (a decoded non-byte
-  term, see C2) crashes the controller with `case_clause`.
-- Consider whether `binary_to_list` on an oversized chunk is acceptable (memory).
-- Validation: handshake interop test across OTP 26/27/28 peers; broker-level test with
-  message batching/flow control.
+1. **One delivery == one f_recv result, enforced at the recv boundary.**
+   `amqp_dist_node:recv/3` now pops **exactly ONE** queued delivery per
+   `gen_server:call(Pid, recv, 'infinity')` (the `handle_call(recv)` clause has always
+   de-queued a single term) and returns it directly. The pre-M3 accumulator
+   (`recv/5`) is gone: with `Length = 0` it merged **zero-or-one** chunks and with
+   its `Length > 0` clause it merged *multiple* deliveries into one `{ok, Data}` —
+   where dist_util's own single-frame parse silently discarded (or guard-failed on)
+   the surplus — a handshake desync. `Length` is now accepted for `gen_tcp` f_recv
+   shape compatibility but deliberately unused: every OTP call site passes `0`
+   (verified across 26.2.5 / 27.3.4.15 / 28.5.0.4, byte-identical `dist_util.erl`),
+   and `0`/`N` behave identically.
+2. **Flat-byte validation is the load-bearing point.** `chunk_to_flat_list/1`
+   (TEST-exported) converts a binary delivery to the flat list dist_util's handshake
+   patterns require (`{ok, [$N | _]}`, `{ok, [$r, ...|SumB]} when length(SumB) =:= 16`,
+   etc.) and passes a flat byte-string iolist (ints 0..255 and/or binaries) through
+   unchanged; **anything else** — a decoded non-byte term that slipped past the C2
+   phase guards, a nested list containing an atom/tuple, a non-byte integer — raises
+   `badarg`, so it can never be handed to dist_util and can never merge with a
+   legitimate frame. `safe_recv/3` (M1, Phase 5) already maps the resulting `badarg`
+   and dead-node exits to `{error, closed}` and the no-data `{error, empty}` spin to
+   `{error, timeout}`, so the controller loop still replies cleanly.
+3. **No data-path change.** The connected-phase data plane is untouched: it is a bare
+   binary delivered by the input handler via `dist_ctrl_put_data` (a flat binary by
+   construction), not the f_recv handshake path; the T7 EUnit tripwire keeps pinning
+   both.
+4. **Tests** — EUnit (64 total, was 60): `is_flat_bytes/1` matrix over the real
+   dist_util iolist shapes (flat/nested-iolist accepted; tuples, atoms, `>255` ints,
+   `-1`, hostile decoded terms rejected); `chunk_to_flat_list/1` binary→list
+   conversion + rejection; `recv/3` **one-delivery-per-message** via a stub node
+   process that implements the exact `handle_call(recv)` gen_server contract (one
+   term per call, `{error, empty}` when drained) — asserting `Length 0` and `42`
+   both return exactly one frame each, never merged, and a binary delivery converts to
+   the list shape; `recv/3` bounded-timeout `{error, timeout}` on an empty queue.
+   CT 15/15 unchanged (the existing t1/t3 handshake cases exercise the recv path in
+   situ on a real broker).
+5. **Validation** — EUnit 64/64 and CT 15/15 on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4
+   (commit `dd92985`). Pre-fix code: the `Length > 0` merge branch was present and
+   untested; the new one-delivery EUnit tests pin the behavior the merge path could
+   have corrupted.
+
+### Phase 6 status (M3)
+
+| Item | Status |
+|------|--------|
+| `recv/3` single-delivery semantics (accumulator/`Length>0` merge path removed) | ✅ done |
+| `chunk_to_flat_list/1` binary→list + flatness enforcement (TEST-exported) | ✅ done |
+| `is_flat_bytes/1` pure guard (TEST-exported) | ✅ done |
+| EUnit: `is_flat_bytes` matrix + `chunk_to_flat_list` + one-delivery-per-message via recv-contract stub + recv timeout (64 total) | ✅ done |
+| CT 15/15 green on 26/27/28 (real-broker handshake cases exercise the recv path) | ✅ done |
+| Full matrix green (26/27/28, EUnit 64/64 + CT 15/15) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5 / 27.3.4.15 / 28.5.0.4
+`dist_util.erl`, `inet_tcp_dist.erl`, `gen_tcp` docs; the whole recv
+section is **byte-identical** across all three versions):
+there are exactly **7 `f_recv` call sites** in dist_util — `recv_name/1`
+(26:724), `recv_challenge/1` (26:907), `recv_complement/1` (26:952),
+`recv_challenge_reply/3` (26:973), `recv_challenge_ack/3` (26:997),
+`recv_status/1` (26:1022) and `recv_status_reply/1` (26:1078) — and **every one
+passes `(Socket, 0, infinity)`**: no `Length > 0` site exists in any version, and
+`f_recv` is never called after the handshake (con_loop uses `erlang:dist_get_data`).
+Each `recv_*` parses ONE frame from its single `{ok, Data}` and consumed surplus is
+**lost, never re-chunked**: `recv_name_new`/`recv_challenge_new` do
+`{Name, _Residue} = lists:split(NameLen, Rest)` ignoring the residue (26:761, 26:924)
+and `recv_status` "snamed:" swallows a trailing `_/binary` (26:1024); the
+exact-length matches — `recv_complement` `{ok,[$c,...]}` (26:953),
+`recv_challenge_reply` `when length(SumB) =:= 16` (26:974),
+`recv_challenge_ack` `when length(SumB) =:= 16` (26:998) — *fail* on a merged tail and
+`?shutdown2` the connection. There is no `unrecv`/byte-carry-over anywhere in
+dist_util (the "pending" machinery is net_kernel connection bookkeeping, 26:304-391,
+not receive buffering). The reference carrier `inet_tcp_dist` never exercises this:
+it runs the handshake on `{packet,4}` passive sockets (`f_setopts_pre_nodeup`
+28:110-115) so each `gen_tcp:recv(S, 0)` returns exactly one length-stripped packet
+(`gen_tcp` docs: `Length` is only meaningful in raw mode; in packet mode the driver
+returns a whole packet) — so this AMQP carrier is the ONLY enforcement point and must
+keep returning **flat lists** for the handshake (a binary `{ok, <<$N,...>>}` cannot
+match the `[$X | _]` patterns and falls into the `Other`→`?shutdown2` catch-all; the
+carrier's existing binary→list conversion preserves the shape, and the OTP-expert
+finding from Phase 0 T3/T7 — all f_recv sites pattern-match list chunks — is now
+explicitly load-bearing and unit-pinned).
 
 ---
 
