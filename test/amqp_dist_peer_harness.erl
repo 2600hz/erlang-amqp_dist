@@ -446,6 +446,37 @@ do_role("t3_handshake_buffering", [GateFile, RemoteNode]) ->
      ,values => Received
      };
 %% ------------------------------------------------------------------
+%% m5_dist_listen_false WaitMs
+%%
+%% M5: this peer is booted with `-dist_listen false` (plus -hidden),
+%% exercising net_kernel's start_protos_no_listen path, which calls
+%% Mod:address/1 (undef) then Mod:address/0. Just booting this far
+%% proves address/0 exists and returns a usable #net_address{} (pre-M5
+%% the VM aborted at init with an uncaught error:undef). NOTE: with
+%% dist_listen=false net_kernel NEVER calls listen/1 or accept/1 (OTP-
+%% expert), so the amqp_dist_acceptor is NOT started by this boot -- do
+%% not wait for it; the module is outbound-only in this mode (see PLAN
+%% M5 OTP-expert grounding). We settle briefly for net_kernel init, then
+%% record the address record.
+%% ------------------------------------------------------------------
+do_role("m5_dist_listen_false", [WaitMs]) ->
+    timer:sleep(erlang:min(list_to_integer(WaitMs), 3000)),
+    Addr = amqp_dist:address(),
+    #net_address{} = Addr,
+    undefined = element(2, Addr),        % address field unset
+    Host = element(3, Addr),
+    amqp = element(4, Addr),             % protocol
+    amqp = element(5, Addr),             % family
+    #{booted => true
+     ,addr_host_ok => is_list(Host) andalso Host =/= []
+     ,addr_protocol => element(4, Addr)
+     ,addr_family => element(5, Addr)
+     ,addr_host => Host
+     ,hidden => am_i_hidden()
+     ,dist_listen => node_dist_listen()
+     };
+
+%% ------------------------------------------------------------------
 %% ping_peer PeerNode WaitMs
 %%
 %% Waits until Peer is discovered/connected, then does an rpc round-trip
@@ -797,6 +828,30 @@ collect_t3(N, Timeout) ->
 %% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
+
+%% M5 (peer): is this node hidden? net_kernel:node_info/1 returns
+%% {node_type(), _} -- `hidden` / `visible` (OTP 26/27) or
+%% {ok, NodeType} (OTP >= 28). dist_listen=false forces hidden=true,
+%% so this documents the boot profile; the case only asserts booted+ADDR.
+am_i_hidden() ->
+    try net_kernel:node_info(node()) of
+        {ok, Type} when Type =:= hidden; Type =:= visible -> Type;
+        {Type, _} when Type =:= hidden; Type =:= visible -> Type;
+        _ -> unknown
+    catch
+        _:_ -> unknown
+    end.
+
+%% M5 (peer): net_kernel:get_dist_listen/0 (OTP >= 27) reports the
+%% effective dist_listen; on 26 the function does not exist -> unknown.
+node_dist_listen() ->
+    try net_kernel:get_dist_listen() of
+        B when is_boolean(B) -> B;
+        _ -> unknown
+    catch
+        error:undef -> unknown;
+        _:_ -> unknown
+    end.
 
 %% t6_expiry: a connect to the dead peer must return false (the carrier
 %% must not crash on it). net_kernel:connect_node is async; spawn a

@@ -19,6 +19,7 @@
         ,setup/5
         ,close/1
         ,select/1
+        ,address/0
         ]).
 
 %% api
@@ -48,6 +49,7 @@
         ,death_row/1
         ,safe_send/2
         ,safe_recv/3
+        ,creation/0
         ]).
 -endif.
 
@@ -119,6 +121,69 @@ select(Node) ->
     amqp_dist_acceptor:is_up(Node).
 
 %% ------------------------------------------------------------
+%% M5 (PLAN.md): the address of this node as seen by the carrier,
+%% without a listen socket. Required by net_kernel for
+%% `-dist_listen false` / dynamic-node-name boots:
+%% `start_protos_no_listen` calls `Mod:address(Host)` (catching
+%% undef) then `Mod:address()`; with neither exported, boot aborts
+%% with an uncaught undef (net_kernel.erl 28.5.0.4:2612-2616,
+%% identical 26/27). Mirrors inet_tcp_dist:address/0
+%% (inet_tcp_dist.erl:83-95): host via inet:gethostname(), the
+%% `address` field intentionally unset, family/protocol = amqp.
+%% Note (OTP-expert): with `-dist_listen false` net_kernel never
+%% calls listen/1 or accept/1 -- the module only dials OUT through
+%% select/1 + setup/5; broker-routed inbound connections require
+%% dist_listen true.
+%% ------------------------------------------------------------
+address() ->
+    {ok, Host} = inet:gethostname(),
+    #net_address{host = Host
+                ,protocol = amqp
+                ,family = amqp
+                }.
+
+%% M5 (PLAN.md): a fresh, non-reused distribution `Creation`.
+%%
+%% net_kernel calls `Mod:listen/1` exactly once per protocol at boot
+%% and feeds the third tuple element into `set_node / erlang:setnode`
+%% (`start_protos_listen`, net_kernel.erl 28.5.0.4:2650-2695). The
+%% creation is this node's incarnation identity: it is echoed in
+%% every dist 'N' frame (`dist_util:send_name`, erts_internal:
+%% get_creation()) and is what lets peers/erts tell a restarted
+%% same-named emulator apart. A CONSTANT creation (the pre-M5 `3`)
+%% means a same-named restart keeps the old incarnation's pids/refs/
+%% monitors "valid-looking" -- stale messages silently mis-delivered.
+%% dist_util NEVER reads the field (it has no access to it: listen's
+%% return goes straight to net_kernel), so the only requirement is
+%% uniqueness per incarnation -- hence net_kernel's own recipe
+%% (create_creation/0, net_kernel.erl 28.5.0.4:2631-2646, reconciled
+%% with the guide's "currently an integer 1, 2, or 3" text): a fresh
+%% 32-bit value per boot, avoiding 0..3.
+%%
+%% Fresh per listen (i.e. per net_kernel boot): net_kernel only calls
+%% listen once, so a per-call random value IS per-boot; restarting the
+%% VM gives a new node. TEST-exported (`creation/0`) so the M5 EUnit
+%% suite can pin "fresh each call" and "avoids 0..3" without needing
+%% a broker.
+-spec creation() -> pos_integer().
+creation() ->
+    %% rand is per-process: guard against an unlikely identity between
+    %% two samples drawn from a seed-interleaved nsync stream by
+    %% resampling until uniqueness holds. `4..16#ffffffff` only (the
+    %% wrap_creation domain); the sample space is huge, so the loop
+    %% ends in one iteration in practice.
+    C = rand:uniform((1 bsl 32) - 1),
+    wrap_creation(C).
+
+wrap_creation(Cr) when Cr >= 4 ->
+    Cr;
+wrap_creation(_Cr) ->
+    %% Rand can return values < 4; mirror net_kernel:wrap_creation/1
+    %% (which only ever receives >= 0 inputs) but resample rather than
+    %% fold, so the result is always a uniform pick from 4..2^32-1.
+    wrap_creation(rand:uniform((1 bsl 32) - 1)).
+
+%% ------------------------------------------------------------
 %% Create the listen socket, i.e. the port that this erlang
 %% node is accessible through.
 %% ------------------------------------------------------------
@@ -131,7 +196,7 @@ listen(Name) ->
                               ,protocol = amqp
                               ,family = amqp
                               }
-                 ,3
+                 ,creation()
                  }
             };
         Else -> Else
@@ -248,13 +313,19 @@ do_setup(Kernel, Node, Type, MyNode, _LongOrShortNames, SetupTime) ->
             DistCtrl = spawn_dist_cntrlr(Pid),
             call_ctrlr(DistCtrl, {supervisor, self()}),
             HSData0 = hs_data_common(DistCtrl),
+            %% M4 (PLAN.md): `other_version` in #hs_data{} is write-only
+            %% dead weight in OTP 26/27/28 (nothing in dist_util/erts
+            %% ever reads it; old-'n'-sender compat is driven by
+            %% other_creation + flags -- recv_name_old/recv_complement/
+            %% check_dflags). inet_tcp_dist sets it only on the
+            %% we-started side (from epmd), and the field is unused
+            %% either way, so we no longer construct it (undefined).
             HSData = HSData0#hs_data{kernel_pid = Kernel
                                     ,other_node = Node
                                     ,this_node = MyNode
                                     ,socket = DistCtrl
                                     ,timer = Timer
                                     ,this_flags = 0
-                                    ,other_version = 5
                                     ,request_type = Type
                                     },
             dist_util:handshake_we_started(HSData);

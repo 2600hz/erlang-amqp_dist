@@ -74,6 +74,7 @@ all() ->
     ,t7_reconnect
     ,t8_security
     ,t9_recovery
+    ,t10_dist_listen_false
     ].
 
 suite() ->
@@ -855,6 +856,51 @@ t9_recovery(Config) ->
     end.
 
 %% ------------------------------------------------------------------
+%% M5 - t10_dist_listen_false: `-dist_listen false` boot requires
+%% Mod:address/0 (M5). Start a peer with the extra listener flag so
+%% net_kernel's start_protos_no_listen path calls Mod:address/1
+%% (undef) then Mod:address/0; the M5 implementation must provide it,
+%% the peer must boot, and the address record must carry host/protocol/
+%% family = amqp (the fields the reference inet_tcp_dist:address/0
+%% sets). This pins the boot-level regression: pre-M5 the peer would
+%% die at init with an uncaught error:undef in start_protos_no_listen.
+%% ------------------------------------------------------------------
+t10_dist_listen_false(Config) ->
+    {Name, Res} = peer_name(Config, "m5"),
+    Spec = start_peer_spec(m5_extra,
+                           ["-dist_listen", "false", "-hidden", "true"]),
+    {P, Log, _} = start_peer(Config, Name, "m5_dist_listen_false",
+                             [integer_to_list(?SETTIME)],
+                             cfg(Config, default), Res, Spec),
+    try
+        Map = assert_ok_result(wait_result(Res, ?RESULT_TIMEOUT), [Log]),
+        true = maps:get(booted, Map),
+        amqp = maps:get(addr_protocol, Map),
+        amqp = maps:get(addr_family, Map),
+        true = maps:get(addr_host_ok, Map),
+        ct:log("t10_dist_listen_false: (M5) address/0 + -dist_listen false "
+               "boot: ~p", [Map]),
+        ok
+    after
+        kill_peers([P])
+    end.
+
+%% build the Spec map (erl + -pa + extra args before the harness flags).
+%% start_peer/7 takes the same shape as the cross-version spec (line 891):
+%% #{erl := Erl, pa := Pa} -- extra args are prepended after -pa, before
+%% -noshell (see the clause that matches #{erl := Erl, pa := Pa}).
+start_peer_spec(Key, ExtraArgs) when Key =:= m5_extra ->
+    case get(m5_spec) of
+        undefined ->
+            put(m5_spec, #{erl => os:find_executable("erl")
+                          ,pa => peer_pa_args()
+                          ,extra => ExtraArgs
+                          }),
+            get(m5_spec);
+        S -> S
+    end.
+
+%% ------------------------------------------------------------------
 %% Assertions
 %% ------------------------------------------------------------------
 
@@ -925,11 +971,13 @@ start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile, undefined) ->
     start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile,
                #{erl => os:find_executable("erl"), pa => peer_pa_args()});
 start_peer(Config, FullName, Role, RoleArgs, CfgFile, ResultFile,
-           #{erl := Erl, pa := Pa}) ->
+           #{erl := Erl, pa := Pa} = Spec) ->
     Work = ?config(work_dir, Config),
     LogFile = filename:join(Work, atom_or_string_to_filename(FullName) ++ ".log"),
+    Extra = maps:get(extra, Spec, []),
     Args = [Erl
            | Pa
+            ++ Extra
             ++ ["-noshell"
                ,"-proto_dist", "amqp"
                ,"-no_epmd"

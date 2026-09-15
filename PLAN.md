@@ -46,11 +46,24 @@ handshake patterns require, and fails closed on any non-flat term; the pre-M3
 EUnit 64/64, CT 15/15). See the M3 section, "M3 fix approach (Phase 6)" and
 "Phase 6 status (M3)" below.
 
-Next fix: **M2** (send framing is *mostly* landed by the M1 send-path normalization —
-`safe_send/2` accepts iolists and bare binaries; what remains is the data-plane output
-loop's direct binary pass-through, which is correct by construction and pinned by the
-T7 EUnit tripwire) and then **M4/M5** (other_version dead weight, missing `address/0` /
-constant `Creation`), which stay open.
+**Phase 7 — M2 is complete and green on OTP 26/27/28** (send framing closed out: the
+M1 send-path normalization (`safe_send/2`, `iolist_to_binary/1`) already accepts
+iolists AND bare binaries, and the remaining data-plane output loop only ever sees the
+flat binary from `dist_ctrl_get_data` — correct by construction; the T7 EUnit tripwire
+(`encode_binary_input_test`, `encode_decode_round_trip_test_`) stays the guard. No
+code change beyond M1 was needed; the M2 row in the summary table is now
+✅ **fixed (Phase 7)**. EUnit 68/68, CT 16/16).
+
+**Phase 8 — M4/M5 are complete and green on OTP 26/27/28** (`other_version` removed
+from `do_setup` (dead field, write-only in all three OTPs); `address/0` added with the
+reference-carrier shape; `listen/1` now returns a fresh per-boot `Creation` instead of
+the constant `3`; EUnit 68/68, CT 16/16 incl. new `t10_dist_listen_false`). See the M4
+and M5 sections, "M4 fix approach (Phase 8)" / "M5 fix approach (Phase 8)" and "Phase 8
+status (M4+M5)" below.
+
+Remaining open: the minor items **m1–m7** (timeouts, `getopts/2` shape, delivery
+guarantees, encoding overhead, teardown, handshake tick state machine, `.app.src` env
+defaults), which are robustness/performance nits rather than correctness breaks.
 
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
@@ -73,10 +86,10 @@ Legend:
 | C3 | C | acceptor `maybe_connect` | sign inversion + ms/µs mix makes auto-reconnect after disconnect never fire — **fixed (Phase 2, commit `33ecb99`), green 26/27/28** |
 | C4 | C | node channel recovery | dead per-node channel/queue (basic.cancel / channel DOWN) → dangling connection, no re-creation — **fixed (Phase 4), green 26/27/28** |
 | M1 | M | dist_util `f_send` contract | send path can return non-`ok`/`{error,_}` values → `case_clause` mid-handshake — **fixed (Phase 5), green 26/27/28** |
-| M2 | M | send framing | `list_to_binary(Packet)` is only accidentally safe; f_send may be given a bare binary — **send-path normalization landed with M1 (Phase 5)** |
+| M2 | M | send framing | `list_to_binary(Packet)` is only accidentally safe; f_send may be given a bare binary — **fixed (Phase 7): `safe_send/2` iolist-or-binary normalization (M1) + data plane proven binary-only; T7 tripwire stays** |
 | M3 | M | recv framing | one-delivery-per-message assumption is load-bearing and unenforced — **fixed (Phase 6, commit `dd92985`), green 26/27/28** |
-| M4 | M | `other_version` | hardcoded `5` is dead weight (field never read by dist_util) |
-| M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity |
+| M4 | M | `other_version` | hardcoded `5` is dead weight (field never read by dist_util) — **fixed (Phase 8): removed from `do_setup`; field documented write-only** |
+| M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity — **fixed (Phase 8): `address/0` added, fresh per-boot `Creation`** |
 | m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime |
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` |
 | m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall |
@@ -843,6 +856,12 @@ explicitly load-bearing and unit-pinned).
 
 ## M4 — `other_version = 5` is dead weight
 
+> **Phase 8 status: fixed.** The `other_version = 5` record update was
+> removed from `do_setup`; the field is documented write-only in all
+> three supported OTPs. The write-up above stays as history; "M4 fix
+> approach (Phase 8)" / "Phase 8 status (M4+M5)" below supersede the
+> open caveats.
+
 Where to look:
 
 - `src/amqp_dist.erl` `do_setup/6` (~line 186): `other_version = 5` in `#hs_data{}`
@@ -864,9 +883,111 @@ Caveats / things to validate:
   `'n'` senders (pre-OTP-25) — confirm whether the AMQP carrier needs to support old
   peers at all.
 
+### M4 fix approach (Phase 8)
+
+1. **Remove the dead assignment** — `amqp_dist:do_setup/6` no longer sets
+   `#hs_data.other_version` (was `= 5`); the field is left `undefined`, exactly what
+   the reference carrier's other-started side (`inet_tcp_dist:do_accept/7`) does. The
+   shared `dist_util.hrl` record keeps the field (we do not own kernel) — we just stop
+   constructing it. `other_version` is **write-only in OTP 26.2.5 / 27.3.4.15 /
+   28.5.0.4**: a full-tree grep finds only the record definition (`dist_util.hrl:54/56`)
+   and the *writers* in `inet_tcp_dist:do_setup` (the epmd-derived `Version`),
+   `inet_epmd_dist`, `ssl`'s `inet_tls_dist`, and the OTP examples — **zero reads** in
+   any handshake path. The old-'n'-sender (pre-OTP-25) compatibility surface is driven
+   entirely by `other_creation` + flags (`recv_name_old`/`recv_complement`/
+   `check_dflags`), never `other_version`.
+2. **Comment the reason** in `do_setup` so a future reader does not "helpfully"
+   restore a literal.
+3. **Tests** — EUnit `m4_other_version_dead_test`: renders `amqp_dist`'s abstract
+   code (`debug_info` is enabled) and asserts no `other_version = <value>` assignment
+   exists; the comment-only mention is allowed. This pins the "no dead weight comes
+   back" property across the matrix.
+
+### M5 fix approach (Phase 8)
+
+1. **Add `address/0`** (required for `-dist_listen false` / dynamic-node-name boots).
+   `net_kernel:start_protos_no_listen/6` calls `Mod:address(Host)` catching
+   `error:undef`, then `Mod:address()` **uncaught** — with neither exported, the node
+   **aborts at boot** (init → gen_server init crash → kernel terminates), it does not
+   skip the protocol. The implementation mirrors `inet_tcp_dist:address/0`
+   (`inet_tcp_dist.erl:83-95`): `{ok, Host} = inet:gethostname()`,
+   `#net_address{host = Host, protocol = amqp, family = amqp}` with the `address`
+   field intentionally unset. `address/1` is not needed (no shipped carrier exports
+   it; net_kernel tries it only as a superset hook).
+2. **Fresh per-boot `Creation` in `listen/1`** — the third tuple element is this
+   node's incarnation identity. net_kernel feeds it once to `set_node` →
+   `erlang:setnode` at boot (`start_protos_listen`, `net_kernel.erl:2650-2695`), and
+   every dist `'N'` frame echoes it back via `erts_internal:get_creation()`
+   (`dist_util:send_name`); a **constant** creation (the pre-M5 `3`) means a
+   same-named restart keeps the old incarnation's pids/refs/monitors "valid-looking" —
+   stale messages can silently mis-deliver. `dist_util` never reads `listen`'s
+   Creation itself (it reaches net_kernel directly), so the only requirement is
+   uniqueness per incarnation — hence `creation/0`: a fresh `rand:uniform(2^32-1)`
+   resampled into `4..2^32-1` (the `wrap_creation` domain; mirrors
+   `net_kernel:create_creation/0`, `net_kernel.erl:2631-2646`), called from
+   `listen/1`. net_kernel calls `listen/1` exactly once per protocol at boot, so
+   per-call random IS per-boot. TEST-exported (`amqp_dist:creation/0`) so the EUnit
+   suite can pin "fresh per call / never 0..3".
+3. **Document the `-dist_listen false` mode** — with `dist_listen=false` net_kernel
+   never calls `listen/1` or `accept/1` (`get_proto_mod` requires
+   `#listen.accept =/= undefined`); the module is **outbound-only** (select + setup
+   dial out), broker-routed *inbound* connections need `dist_listen true`
+   (hidden-ness is separately controllable).
+4. **Tests** — EUnit: `m5_address_shape_test` (record fields, `address` unset,
+   host non-empty, protocol/family = amqp), `m5_address_exported_test`
+   (`function_exported/3`), `m5_creation_fresh_and_in_domain_test` (N distinct
+   samples, all in `4..2^32-1`, none equal — pre-M5 always `3`). CT
+   `t10_dist_listen_false`: a peer booted with `-dist_listen false -hidden true`
+   (extra erl args via a `Spec` map in the harness `start_peer/7`); the peer role
+   `m5_dist_listen_false` records `amqp_dist:address()` (host/protocol/family) and
+   that it booted — pre-M5 this peer died at init with an uncaught
+   `error:undef` (the M5 boot regression).
+
+### Phase 8 status (M4+M5)
+
+| Item | Status |
+|------|--------|
+| M4: `other_version = 5` removed from `do_setup/6` (+ why-comment) | ✅ done |
+| M4: EUnit `m4_other_version_dead_test` (no assignment in abstract code) | ✅ done |
+| M5: `address/0` added (reference shape; `address` field unset) | ✅ done |
+| M5: `creation/0` fresh per listen, `4..2^32-1` domain, TEST-exported | ✅ done |
+| M5: `listen/1` uses `creation()` (constant `3` gone) | ✅ done |
+| M5: EUnit `m5_address_shape` + `m5_address_exported` + `m5_creation_fresh` | ✅ done |
+| M5: CT `t10_dist_listen_false` (extra erl args spec in `start_peer/7`; peer boots with `-dist_listen false`) | ✅ done |
+| Full matrix green (26/27/28, EUnit 68/68 + CT 16/16) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5 / 27.3.4.15 / 28.5.0.4 kernel + erts
+sources, `alt_dist` guides): `#hs_data.other_version` is write-only in all three
+releases (only the `dist_util.hrl:54/56` record def + record *constructors* in
+`inet_tcp_dist:do_setup` / `inet_epmd_dist` / ssl `inet_tls_dist` / OTP examples ever
+mention it; dist_util/erts read it **nowhere**); old-'n'-sender compat is driven by
+`recv_name_old`/`recv_complement`/`check_dflags` via `other_creation` + flags, and
+`recv_name_old` itself is still present (and still commented "Can be safely removed in
+OTP-27.0") in 28.5.0.4. `start_protos_no_listen` (`net_kernel.erl:2599-2630`) calls
+`Mod:address(Host)` inside a try/catching `error:undef` then `Mod:address()`
+**uncaught** (:2612-2616) before building `#listen{accept = undefined}`; a missing
+`address/0` therefore aborts boot (init crash → net_sup → kernel terminates), and
+`get_proto_mod` (:1865-1873) requires `accept =/= undefined` so `dist_listen=false`
+nodes are outbound-only. `inet_tcp_dist:address/0` is the reference shape
+(:83-95: gethostname + `#net_address{host, protocol=tcp, family}` with `address`
+unset). `listen`'s Creation is consumed exactly once by `set_node`
+(`start_protos_listen` :2650-2695; `set_node` :2715-2727) → `erlang:setnode`, then
+echoed by `dist_util:send_name`/`send_challenge` via `erts_internal:get_creation()`
+(as `creation` in the `'N'` frames; consumed into `other_creation`, never compared).
+`net_kernel:create_creation/0` (:2631-2646) is a fresh
+`binary:decode_unsigned(crypto:strong_rand_bytes(4))` wrapped into `4..2^32-1` — the
+recipe `creation/0` mirrors with `rand` (the alt_dist guide's "integer 1, 2, or 3"
+text is stale). The alt_dist guides list `address()` as mandatory (26 xml:242-252;
+27 md:181-204; 28 md:183-206).
+
 ---
 
 ## M5 — Missing `address/0`; constant `Creation = 3` in `listen/1`
+
+> **Phase 8 status: fixed.** `address/0` added (reference-carrier shape)
+> and `listen/1` now returns a fresh per-boot `Creation` instead of the
+> constant `3` — see "M5 fix approach (Phase 8)" / "Phase 8 status
+> (M4+M5)" above. The write-up below stays as history.
 
 Where to look:
 
@@ -897,6 +1018,13 @@ Caveats / things to validate:
   restarts is at stake).
 - Validation: boot a node with `-proto_dist amqp -dist_listen false`; restart test for
   same-name nodes.
+
+> Phase 8 decisions on the caveats: `-dist_listen false` IS supported
+> (outbound-only; inbound needs `dist_listen true` — see M5 fix
+> approach item 3); the boot-validation exists as CT `t10_dist_listen_false`;
+> the creation is now a fresh 32-bit value per boot (the "stability
+> across restarts" concern was exactly the bug — the only stability that
+> matters is *uniqueness* per incarnation).
 
 ---
 
@@ -1036,7 +1164,8 @@ is defined but unused.
 
 ## Verified non-issues (checked against OTP references, do not re-litigate)
 
-- **`other_version = 5`** (see M4): functionally harmless today.
+- ~~**`other_version = 5`**~~ (see M4): was functionally harmless; **removed Phase 8** —
+  the field is write-only in OTP 26/27/28.
 - **Handshake process model**: running `dist_util:handshake_*` from the spawned
   setup/accept process while `f_send`/`f_recv` route through the controller mirrors the
   gen_tcp_dist reference; `send_pending` is the AMQP analog of `flush_controller`.

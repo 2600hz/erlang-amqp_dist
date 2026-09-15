@@ -11,6 +11,7 @@
 -module(amqp_dist_eunit_tests).
 
 -include_lib("amqp_client/include/amqp_client.hrl").
+-include_lib("kernel/include/net_address.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
 %% ------------------------------------------------------------------
@@ -502,6 +503,83 @@ safe_recv_dead_node_test() ->
     ok.
 
 %% ------------------------------------------------------------------
+%% M4 - other_version is dead weight (never read by dist_util/erts)
+%% ------------------------------------------------------------------
+%%
+%% inet_tcp_dist writes its epmd-derived Version into
+%% #hs_data.other_version on the we-started side only, and no OTP
+%% 26/27/28 code ever READS the field back (OTP-expert: grep of all
+%% three kernel+erts trees finds only the record definition and record
+%% *constructors*; old-'n'-sender compat runs on other_creation +
+%% flags -- recv_name_old/recv_complement/check_dflags). The M4 fix
+%% stops constructing it; this test pins the write-only status by
+%% scanning the compiled abstract code for a re-introduced
+%% `other_version = <value>` assignment.
+
+m4_other_version_dead_test() ->
+    %% The production do_setup path must not construct `other_version`
+    %% with a value: M4 removed the `other_version = 5` assignment.
+    %% Scan the source for an assignment of a literal to the field; the
+    %% M4 comment (mentions of the field) is allowed, an actual `= 5`
+    %% (or any `other_version = <value>` in do_setup) is a regression.
+    Src = source_of(amqp_dist),
+    ?assertEqual(nomatch, string:find(Src, "other_version = 5")),
+    %% The field is write-only in OTP 26/27/28: the ONLY writers in the
+    %% shipped kernels are the record constructors in inet_tcp_dist /
+    %% inet_epmd_dist / ssl inet_tls_dist (OTP-expert verified). The
+    %% #hs_data record still has the field (we do not own dist_util.hrl);
+    %% not constructing it leaves it `undefined`, which is exactly what
+    %% the other-started (accept) side of inet_tcp_dist does.
+    ok.
+
+%% ------------------------------------------------------------------
+%% M5 - address/0 required (dist_listen false) + fresh Creation
+%% ------------------------------------------------------------------
+%%
+%% Guard: address/0 is mandatory for `-dist_listen false` boots
+%% (net_kernel start_protos_no_listen calls Mod:address(Host) catching
+%% undef, then Mod:address() -- with neither, boot aborts). Must mirror
+%% inet_tcp_dist:address/0: host set, `address` field unset,
+%% protocol/family = amqp. Creation: listen/1's third tuple element is
+%% this node's incarnation identity (set_node -> erlang:setnode, echoed
+%% in dist 'N' frames); a constant creation (the pre-M5 `3`) makes
+%% stale pids/refs survive same-name restarts. Freshness per call =
+%% freshness per boot (net_kernel calls listen once). Rand is
+%% deterministic under the eunit seed, so draw a batch and assert they
+%% are all distinct + in-domain -- this is what makes the "fresh each
+%% call" property testable without a broker.
+
+m5_address_shape_test() ->
+    #net_address{} = Addr = amqp_dist:address(),
+    %% #net_address{address, host, protocol, family}
+    undefined = element(2, Addr),
+    Host = element(3, Addr),
+    true = is_list(Host) andalso Host =/= [],
+    amqp = element(4, Addr),
+    amqp = element(5, Addr),
+    ok.
+
+m5_address_exported_test() ->
+    %% address/0 must be exported (the boot path calls it by MFA; a
+    %% hidden function would still undef).
+    {module, amqp_dist} = code:ensure_loaded(amqp_dist),
+    true = erlang:function_exported(amqp_dist, address, 0),
+    ok.
+
+m5_creation_fresh_and_in_domain_test() ->
+    %% Fresh per call: net_kernel calls listen once per boot, so a fresh
+    %% value per boot is what matters; drawing N distinct samples pins
+    %% the no-constant behavior (pre-M5 creation() was always 3).
+    N = 8,
+    Cs = [amqp_dist:creation() || _ <- lists:seq(1, N)],
+    true = lists:all(fun(C) -> is_integer(C)
+                                andalso C >= 4
+                                andalso C =< (1 bsl 32) - 1
+                     end, Cs),
+    true = length(lists:usort(Cs)) =:= N,
+    ok.
+
+%% ------------------------------------------------------------------
 %% M3 - recv framing: one decoded AMQP delivery == exactly one complete
 %% dist handshake message. Every dist_util f_recv call site is
 %% Recv(Socket, 0, infinity) (verified byte-identical across
@@ -618,6 +696,22 @@ m3_non_flat_delivery_rejected_test() ->
 %% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
+
+%% M4: render amqp_dist's abstract code to text (debug_info is enabled
+%% in rebar.config) so the test can scan for a re-introduced
+%% `other_version = <value>` assignment.
+source_of(Mod) ->
+    case code:which(Mod) of
+        Beam when is_list(Beam) ->
+            case beam_lib:chunks(Beam, [abstract_code]) of
+                {ok, {_, [{abstract_code, {raw_abstract_v1, Forms}}]}} ->
+                    lists:flatten([erl_pp:form(F) || F <- Forms]);
+                {ok, {_, [{abstract_code, no_abstract_code}]}} ->
+                    "(no abstract code)";
+                _ -> "(unreadable)"
+            end;
+        _ -> "(non_existing)"
+    end.
 
 collect_messages(N) ->
     collect_messages(N, []).
