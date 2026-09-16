@@ -38,6 +38,13 @@
         ,dist_cntrlr_tick_handler/1
         ]).
 
+-ifdef(TEST).
+-export([setopts/2
+        ,getopts/2
+        ,getopts_fun/2
+        ]).
+-endif.
+
 -export([start_accept/2
         ,accept_loop/2
         ,do_accept/6
@@ -388,7 +395,19 @@ setopts_fun(DistCtrl, Socket) ->
 
 getopts_fun(DistCtrl, Socket) ->
     fun (Ctrl, Opts) when Ctrl == DistCtrl ->
-            getopts(Socket, Opts)
+            %% m2: the OTP-shaped result. getopts/2 itself never raises
+            %% (it ignores the fake socket), but keep the wrapper crash-
+            %% free for any unexpected state.
+            try getopts(Socket, Opts)
+            catch _:_ -> {error, enotsup}
+            end;
+        (_Ctrl, _Opts) ->
+            %% Wrong controller identity: this is the dist_util guard
+            %% shape (every mf_* fun is `when Ctrl == DistCtrl`); a
+            %% mismatched call is a programming error in the caller, but
+            %% report it as unsupported rather than function_clause so a
+            %% net_kernel request path never sees a crash.
+            {error, enotsup}
     end.
 
 setopts(_S, Opts) ->
@@ -398,8 +417,18 @@ setopts(_S, Opts) ->
     Opts1 -> {error, {badopts,Opts1}}
     end.
 
+%% m2 (PLAN.md): getopts/2 must return the OTP-shaped result for its
+%% only consumer -- a user's net_kernel:getopts(Node, Opts), whose spec
+%% is {ok, Opts} | {error, Reason} (OTP-expert: dist_util never calls
+%% mf_getopts with a non-empty list; the sole site is con_loop's
+%% {getopts, Opts} handler forwarding the caller's list verbatim and
+%% relaying the reply unexamined). The pre-m2 bare `[]` was a
+%% shape-dead giveaway to any such caller. There are no socket options
+%% to report on an AMQP carrier, so the valid empty result is
+%% {ok, []}; the getopts_fun wrapper reports unsupported states as
+%% {error, enotsup} (the shape net_kernel:getopts/2 also accepts).
 getopts(_S, _Opts) ->
-    [].
+    {ok, []}.
 
 send_fun() ->
     fun (Ctrlr, Packet) ->

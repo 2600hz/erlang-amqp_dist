@@ -549,7 +549,10 @@ decode_frame(Payload, _Max) ->
 %% across frames), so the carrier enforces its own cap.
 -spec max_payload_size() -> pos_integer().
 max_payload_size() ->
-    application:get_env(amqp_dist, max_payload_size, ?AMQP_DIST_MAX_PAYLOAD_DEFAULT).
+    %% m7: single source of truth -- default_value/1 in this module
+    %% (parameter/1 == application:get_env fallback), same value a loaded
+    %% .app.src carries.
+    amqp_dist_acceptor:parameter(max_payload_size).
 
 %% C2: a malformed/suspicious pre-auth frame has been seen on this
 %% node's channel. Fail closed: log it, then stop the node. The dist

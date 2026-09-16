@@ -33,14 +33,23 @@
         ,expire/1
         ,reconnect_eligible/6
         ,maybe_connect/4
+        ,default_value/1
         ]).
 -endif.
 
--define(CONNECTION_TIMEOUT, parameter(connection_timeout_ms)).
 -define(HEARTBEAT_PERIOD, parameter(heartbeat_period_ms)).
 -define(HEARTBEAT_TIMEOUT, parameter(heartbeat_timeout_ms)).
 -define(RECONNECT_AFTER, parameter(pause_before_reconnect_ms)).
 -define(GEN_SERVER_CALL_TIMEOUT, parameter(server_call_timeout_ms)).
+
+%% m7 (PLAN.md): default_value/1 is the SINGLE source of truth for the
+%% operator-tunable env parameters. parameter/1 reads
+%% application:get_env(amqp_dist, Param) with this fallback, so the
+%% behavior for a param that has NOT been tuned is identical whether or
+%% not the amqp_dist .app is loaded -- the .app.src env literals are
+%% kept in sync with these clauses (asserted by the m7 EUnit tests).
+%% Keep every default_value key here also present (and equal) in
+%% src/amqp_dist.app.src.
 
 -define(milliseconds_in_second, 1000).
 -define(microseconds_in_second, 1000000).
@@ -717,7 +726,9 @@ decode_frame(Payload, _Max) ->
 %% across frames), so the carrier enforces its own cap.
 -spec max_payload_size() -> pos_integer().
 max_payload_size() ->
-    application:get_env(amqp_dist, max_payload_size, ?AMQP_DIST_MAX_PAYLOAD_DEFAULT).
+    %% m7: single source of truth -- parameter/1 (get_env fallback to
+    %% default_value/1 below); a loaded .app.src env carries the same.
+    amqp_dist_acceptor:parameter(max_payload_size).
 
 publish(#{heartbeat := false}) -> 'ok';
 publish(#{state := error}) ->
@@ -948,6 +959,10 @@ default_value(min_downtime_on_reconnect_sec) -> 20;
 default_value(max_downtime_on_reconnect_sec) -> 120;
 default_value(uptime_factor) -> 1.5;
 default_value(downtime_factor) -> 1.5;
+%% C2/m7: max_payload_size is an env parameter like the others; central
+%% default_value/1 is the source of truth (the `.app.src` env ships the
+%% same literal; the m7 EUnit asserts the agreement).
+default_value(max_payload_size) -> ?AMQP_DIST_MAX_PAYLOAD_DEFAULT;
 default_value(_) -> undefined.
 
 set_parameter(Param, Value) ->

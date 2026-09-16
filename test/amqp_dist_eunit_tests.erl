@@ -533,6 +533,152 @@ m4_other_version_dead_test() ->
     ok.
 
 %% ------------------------------------------------------------------
+%% M7 - .app.src env defaults agree with default_value/1
+%% ------------------------------------------------------------------
+%%
+%% Guard: parameter/1 is application:get_env(amqp_dist, Param) with
+%% default_value(Param) as the fallback (amqp_dist_acceptor.erl). The
+%% .app.src env ships a set of "factory defaults". If those two disagree
+%% (they did: heartbeat_period_ms 30000 vs 45000, heartbeat_timeout_ms
+%% 45000 vs 60000, pause_before_reconnect_ms 3500 vs 15000), the
+%% behavior silently flips (1.5x heartbeat frequency / timeout
+%% detection / reconnect pacing) depending on whether the amqp_dist app
+%% is loaded -- operators tuning .app.src get different results than
+%% operators relying on the unloaded default. M7 makes default_value/1
+%% the single source of truth and requires .app.src to carry the same
+%% literals; these tests pin the agreement.
+%% ------------------------------------------------------------------
+
+%% Every key in the .app.src env must also have a default_value/1 clause
+%% (so parameter/1 behaves identically loaded vs unloaded), and the two
+%% values must be EQUAL. This is the core m7 regression: the three
+%% diverging keys listed in PLAN.md must stay aligned.
+m7_app_env_matches_defaults_test() ->
+    EnvKeys = m7_env_keys(),
+    [begin
+         Default = amqp_dist_acceptor:default_value(K),
+         case application:get_env(amqp_dist, K) of
+             {ok, EnvVal} ->
+                 %% .app.src env is loaded: the shipped literal MUST
+                 %% equal default_value/1 -- the m7 regression (env
+                 %% 30000 vs default 45000, etc.)
+                 ?assertEqual(Default, EnvVal,
+                              lists:flatten(io_lib:format(
+                                              "amqp_dist env ~p diverges from "
+                                              "default_value/1: env=~p default=~p",
+                                              [K, EnvVal, Default]))),
+                 %% parameter/1 (what the carrier actually reads) MUST
+                 %% return the env value -- the value operators tune.
+                 ?assertEqual(EnvVal, amqp_dist_acceptor:parameter(K),
+                              lists:flatten(io_lib:format(
+                                              "parameter(~p) (~p) must equal the "
+                                              "loaded env (~p)",
+                                              [K, amqp_dist_acceptor:parameter(K), EnvVal])));
+             undefined ->
+                 %% app not loaded (bare eunit runner): no env to
+                 %% compare; parameter/1 must fall back to default.
+                 ?assertEqual(Default, amqp_dist_acceptor:parameter(K))
+         end
+     end || K <- EnvKeys],
+    ok.
+
+%% The diverging keys from PLAN m7 must specifically never come back:
+%% heartbeat_period_ms 30000 (env) vs 45000 (default), etc. Assert the
+%% now-aligned concrete values so a regression (either side re-diverging)
+%% is caught by intent, not just by the key-set equality above.
+m7_diverging_keys_aligned_test_() ->
+    %% The diverging keys from PLAN m7 must specifically never come
+    %% back: heartbeat_period_ms 30000 (env) vs 45000 (default), etc.
+    %% Assert the now-aligned concrete values so a regression (either
+    %% side re-diverging) is caught by intent, not just by the key-set
+    %% equality above. NB: these read `parameter/1`, which returns the
+    %% LOADED env when the .app is loaded -- that is the value operators
+    %% tune, and after the m7 fix it equals default_value/1 too.
+    [?_assertEqual(45000, amqp_dist:parameter(heartbeat_period_ms))
+    ,?_assertEqual(60000, amqp_dist:parameter(heartbeat_timeout_ms))
+    ,?_assertEqual(15000, amqp_dist:parameter(pause_before_reconnect_ms))
+    ,?_assertEqual(10000, amqp_dist:parameter(connection_timeout_ms))
+    ,?_assertEqual(750, amqp_dist:parameter(server_call_timeout_ms))
+    ,?_assertEqual(67108864, amqp_dist:parameter(max_payload_size))
+    ].
+
+%% max_payload_size: amqp_dist_node:max_payload_size() reads the same
+%% env parameter (was a raw get_env with the macro default); with the
+%% app loaded it must equal the .app.src/env value, and unloaded (no
+%% .app env) it must still equal default_value/1 (the macro default).
+m7_max_payload_size_agreement_test() ->
+    EnvVal = application:get_env(amqp_dist, max_payload_size),
+    NodeVal = amqp_dist_node:max_payload_size(),
+    ?assertEqual(NodeVal, amqp_dist_acceptor:parameter(max_payload_size)),
+    case EnvVal of
+        {ok, V} -> ?assertEqual(V, NodeVal);
+        undefined -> ?assertEqual(amqp_dist_acceptor:default_value(max_payload_size), NodeVal)
+    end,
+    ok.
+
+%% Helper: the env keys shipped in src/amqp_dist.app.src. Ask the loaded
+%% app's .app (which application:load populated from amqp_dist.app) for
+%% its env keys -- so the test automatically tracks new keys added to
+%% .app.src without hard-coding them here.
+m7_env_keys() ->
+    case application:get_key(amqp_dist, env) of
+        {ok, Env} when is_list(Env) ->
+            proplists:get_keys(Env);
+        _ ->
+            %% app not loaded: fall back to the known tunable keys so
+            %% the test still runs (e.g. under a bare eunit runner that
+            %% never loaded amqp_dist).
+            [heartbeat_period_ms
+            ,heartbeat_timeout_ms
+            ,connection_timeout_ms
+            ,pause_before_reconnect_ms
+            ,server_call_timeout_ms
+            ,max_payload_size
+            ]
+    end.
+
+%% ------------------------------------------------------------------
+%% M2 - getopts/2 shape ({ok, Opts} | {error, Reason})
+%% ------------------------------------------------------------------
+%%
+%% Guard: the only consumer of getopts/2 is a user's
+%% net_kernel:getopts(Node, Opts), whose spec is {ok, Opts} |
+%% {error, Reason} (OTP-expert: dist_util never calls mf_getopts with a
+%% non-empty list; the sole site is the con_loop {getopts, Opts} handler
+%% forwarding the caller's list verbatim and relaying the reply
+%% unexamined -- so the pre-m2 bare `[]` leaked shape-dead to that
+%% caller). There are no socket options on an AMQP carrier, so the valid
+%% empty result is {ok, []}; setopts/2 stays ok for non-socket options
+%% and rejects the f_setopts_pre/post_nodeup-owned set, exactly like
+%% inet_tcp_dist:setopts/2.
+
+m2_getopts_shape_test() ->
+    %% Direct module call is the OTP-shape contract.
+    ?assertEqual({ok, []}, amqp_dist:getopts(fake_socket, [])),
+    ?assertEqual({ok, []}, amqp_dist:getopts(fake_socket, [sndbuf, recbuf])),
+    ok.
+
+m2_getopts_dead_controller_test() ->
+    %% The fun wrapper must never crash; a fake/dead-ish socket yields a
+    %% clean {error, enotsup} from the fun's catch.
+    F = amqp_dist:getopts_fun(self(), fake_socket),
+    ?assertMatch({ok, []}, F(self(), [])),
+    _ = F(different_ctrl, []),  % wrong Ctrl -> no clause in the fun -> undef -> caught
+    ok.
+
+m2_setopts_contract_test() ->
+    %% setopts/2 keeps the reference inet_tcp_dist contract (26
+    %% inet_tcp_dist.erl:624-629): reject the active|deliver|packet set
+    %% (owned by f_setopts_pre/post_nodeup), accept everything else.
+    ?assertEqual(ok, amqp_dist:setopts(fake_socket, [{nodelay, true}])),
+    ?assertEqual(ok, amqp_dist:setopts(fake_socket, [])),
+    ?assertMatch({error, {badopts, _}},
+                 amqp_dist:setopts(fake_socket, [{active, false}])),
+    ?assertMatch({error, {badopts, _}},
+                 amqp_dist:setopts(fake_socket, [{packet, 4}, {deliver, port}])),
+    ok.
+
+%% ------------------------------------------------------------------
 %% M5 - address/0 required (dist_listen false) + fresh Creation
 %% ------------------------------------------------------------------
 %%

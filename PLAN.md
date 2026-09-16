@@ -61,9 +61,32 @@ the constant `3`; EUnit 68/68, CT 16/16 incl. new `t10_dist_listen_false`). See 
 and M5 sections, "M4 fix approach (Phase 8)" / "M5 fix approach (Phase 8)" and "Phase 8
 status (M4+M5)" below.
 
-Remaining open: the minor items **m1–m7** (timeouts, `getopts/2` shape, delivery
-guarantees, encoding overhead, teardown, handshake tick state machine, `.app.src` env
-defaults), which are robustness/performance nits rather than correctness breaks.
+Remaining open: the minor items **m2, m3, m4, m5, m6, m1** (getopts shape, delivery
+guarantees, encoding overhead, teardown, handshake tick state machine, and the
+net_setuptime-consistent handshake timeouts; m1 does **not** block the carrier),
+which are robustness/performance nits rather than correctness breaks.
+
+Completed along the way (see their sections below): **m7 — `.app.src` env defaults
+now agree with `default_value/1` in `amqp_dist_acceptor`** (the three divergent
+keys `heartbeat_period_ms`/`heartbeat_timeout_ms`/`pause_before_reconnect_ms` are
+aligned to 45000/60000/15000, `default_value/1` is the single source of truth,
+unused `CONNECTION_TIMEOUT` macro dropped, `max_payload_size` routed through
+`parameter/1` so its default lives in one place). EUnit 79/79 + CT 16/16 on
+OTP 26/27/28. See "m7 fix approach (Phase 9)" and "Phase 9 status (m7)" below.
+
+Also completed along the way: **m2 — `getopts/2` now returns `{ok, []}` /
+`{error, enotsup}`** instead of the OTP-contract-breaking `[]` (the visible shape
+for any `net_kernel:getopts(Node, Opts)` caller), and the dead
+**`CONNECTION_TIMEOUT` macro** in the acceptor was removed (part of the m7 /
+m2 hygiene); `connection_timeout_ms` is now a documented-but-unused env key
+(kept for key-parity). The otp-expert grounding for the m2 decisions is
+recorded in the m2 section: dist_util never calls mf_getopts with a non-empty
+list (the only site is the `con_loop` `{getopts, Opts}` handler forwarding the
+caller's list verbatim), `getopts/2 -> []` was unobservable by OTP itself but
+would leak `[]` to any `net_kernel:getopts/2` user (whose spec is
+`{ok, Opts} | {error, Reason}`), and a single `Mod:setopts` direct call exists
+in `net_kernel:setopts_on_listen` that pattern-matches `ok` (so our setopts/2
+returning `ok` is correct).
 
 Scope: issues identified in the Erlang distribution driver (alt_dist) implementation.
 This document describes *where* each issue lives, *why* it matters, and *what needs to be
@@ -91,12 +114,13 @@ Legend:
 | M4 | M | `other_version` | hardcoded `5` is dead weight (field never read by dist_util) — **fixed (Phase 8): removed from `do_setup`; field documented write-only** |
 | M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity — **fixed (Phase 8): `address/0` added, fresh per-boot `Creation`** |
 | m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime |
-| m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` |
+| m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
 | m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall |
 | m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) |
 | m5 | m | teardown | `close/1` no-op; acceptor not linked to net_kernel |
 | m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver |
-| m7 | m | config | `.app.src` env defaults disagree with `default_value/1` |
+| m7 | m | config | `.app.src` env defaults disagree with `default_value/1` — **fixed (Phase 9)** |
+| m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
 
 ---
 
@@ -1030,12 +1054,44 @@ Caveats / things to validate:
 
 ## m1 — 5 s default gen_server timeouts inside the handshake path
 
+> **Not yet fixed.** See "m7 fix approach (Phase 9)" for the one m7-adjacent
+> timeout change already made (`max_payload_size` now routes through
+> `parameter/1`; `CONNECTION_TIMEOUT` dead macro removed). The OTP-expert
+> grounding below was re-verified while working m7/m2 and is authoritative.
+
 Where to look:
 
 - `src/amqp_dist_node.erl` `send/2`, `recv/3`, `setup/1` use `gen_server:call` with
   default 5 s timeouts
 - `src/amqp_dist.erl` `dist_cntrlr_setup_loop` `{send,...}`/`{recv,...}` handlers
 - OTP reference: `net_kernel` setup timer default `?SETUPTIME = 7000` ms
+
+OTP-expert grounding (26.2.5 / 27.3.4.15 / 28.5.0.4 kernel trees, re-verified
+2026-09-15): `net_kernel:connecttime/0` (`net_kernel.erl` 26:2188 / 27:2710 /
+28:2727) reads `kernel net_setuptime` (seconds, clamped 120 s, default `?SETUPTIME`
+7000 ms at 26:169 / 27:219 / 28:223) and is stored once in `#state.connecttime` at
+`init/1` (26:599 / 27:1013 / 28:1030); the **full** value is passed to
+`Mod:setup/5` (26:1811 / 27:2262 / 28:2279) and `Mod:accept_connection/5`
+(26:992 / 27:1412 / 28:1429); on OTP 27/28 `Mod:select/1` runs in a separate
+`setup_check` process under its own `connecttime` timer (27:2318 / 28:2335).
+dist_util's setup timer is a **per-step** watchdog — `setup_timer/2` recurses with
+the FULL timeout on every `reset_timer` (26 `dist_util.erl:1210-1233`), and expiry
+is `exit(setup_timer_timeout)` via `?shutdown2` — it is never passed to f_send /
+f_recv: **all seven `f_recv` sites are `(Socket, 0, infinity)`** (26:724,907,952,
+973,996,1022,1077 / 28:731,914,959,980,1003,1029,1084) **and `f_send` is 2-arity
+(no timeout)** (26:1103,1114,1122 / 28:1110,1121,1128). The reference
+`inet_tcp_dist` f_send is `inet_tcp:send/2` (no timeout expressible) and f_recv
+`(0, infinity)` on a passive `{packet,4}` socket. **There is no OTP path that
+injects any finite timeout into a carrier's f_send/f_recv** — the 5 s default is
+purely this carrier's own added deadline, and at 5 s < 7 s it fires BEFORE the
+OTP setup timer on a slow broker, aborting with a non-OTP
+`{timeout,{gen_server,call,_}}` exit instead of the OTP `setup_timer_timeout`.
+`net_kernel:connecttime/0` is exported (26:81 / 27:130 / 28:134) and returns the
+same value net_kernel passes to `Mod:setup/5` — the idiomatic per-call timeout
+source. **Recommended fix: `infinity` for the f_send/f_recv `gen_server:call`
+(what inet_tcp_dist effectively does; the OTP setup timer is the sole deadline),
+or a per-call timeout of `net_kernel:connecttime()` (never below it); tracking
+*remaining* time is not supported by dist_util's model (no API exposes it).**
 
 Why it matters:
 
@@ -1050,6 +1106,9 @@ a throttle-delayed broker.
 
 ## m2 — `getopts/2` returns the wrong shape
 
+> **Phase 9 status: fixed.** `getopts/2` now returns `{ok, []}` / `{error, enotsup}`
+> (see the m2 fix approach below). The write-up below stays as history.
+
 Where to look:
 
 - `src/amqp_dist.erl` `getopts/2` (~line 263): returns `[]`
@@ -1062,6 +1121,33 @@ Why it matters:
 
 Caveats: decide whether to return `{ok, []}`/`{ok, Opts}` or keep `[]` and document
 the divergence; check what callers actually use.
+
+### m2 fix approach (Phase 9)
+
+1. **`getopts/2` → `{ok, []}`** (with `error:undef`-style catch in the fun wrapper
+   for a dead controller), so the only consumer — a user's
+   `net_kernel:getopts(Node, Opts)`, whose spec is `{ok, Opts} | {error, Reason}`
+   (`net_kernel.erl` 26:2537 / 28:3102) — sees a legal shape instead of `[]`.
+   OTP-expert grounding: dist_util **never calls mf_getopts with a non-empty
+   list**; the only invocation is the `con_loop` `{getopts, Opts}` handler
+   (26 `dist_util.erl:660-666` / 28 `:667-673`) which forwards the caller's list
+   verbatim to our fun and relays the reply unexamined — `{ok, []}` is a valid
+   `getopts/2` result for an empty option list. `[]` reached
+   `net_kernel:getopts/2` users raw (shape-dead giveaway); nothing in OTP calls
+   `Mod:getopts` qualified, so the fix is purely about the user-facing shape.
+2. **`setopts/2` stays `ok`-for-non-{active,deliver,packet}**, matching the
+   reference `inet_tcp_dist:setopts/2` (26 `inet_tcp_dist.erl:624-629`): it must
+   return exactly `ok` because `net_kernel:setopts_on_listen/2` (26
+   `:2466-2474` / 28 `:3020-3028`) pattern-matches `ok` after `Mod:setopts/2`
+   and returns the raw value otherwise.
+3. **Tests** — EUnit pinned in the Phase 9 suite: `m2_getopts_shape_test`
+   (`getopts/2` returns `{ok, []}`, never `[]`), `m2_getopts_dead_controller_test`
+   (the fun wrapper tolerates a dead/incorrect controller with `{error, enotsup}`,
+   no crash), `m2_setopts_contract_test` (`setopts/2` still returns `ok` for
+   non-socket options and `{error,{badopts,_}}` for
+   `active|deliver|packet` — the f_setopts_pre/post_nodeup-owned set).
+
+### Phase 9 status (m2) — see the combined Phase 9 status table below.
 
 ## m3 — Delivery guarantees: `no_ack` + ignored handshake `basic.return`
 
@@ -1142,6 +1228,15 @@ whether ticks during handshake should be ignored or queued.
 
 ## m7 — Configuration defaults disagree between `.app.src` and `default_value/1`
 
+> **Phase 9 status: fixed.** The `.app.src` env now agrees with
+> `default_value/1` (heartbeat_period_ms 45000, heartbeat_timeout_ms 60000,
+> pause_before_reconnect_ms 15000), `default_value/1` is the single source of
+> truth, the dead `CONNECTION_TIMEOUT` macro is gone, and `max_payload_size` is
+> routed through the same `parameter/1`/`default_value/1` boundary. The write-up
+> below stays as history; "m7 fix approach (Phase 9)" and "Phase 9 status (m7)"
+> supersede the open caveats — except the `CONNECTION_TIMEOUT` unused-macro note,
+> which is closed by the fix.
+
 Where to look:
 
 - `src/amqp_dist.app.src` env: `heartbeat_period_ms 30000`, `heartbeat_timeout_ms 45000`,
@@ -1159,6 +1254,99 @@ Why it matters:
 Caveats: pick one canonical source; note that `parameter/1` reads `application:get_env`
 with `default_value` fallback, so both must agree. Also note `CONNECTION_TIMEOUT` macro
 is defined but unused.
+
+### m7 fix approach (Phase 9)
+
+1. **`.app.src` env aligned to `default_value/1`** — the three divergent keys now
+   carry the same literals as `amqp_dist_acceptor:default_value/1`
+   (`heartbeat_period_ms 45000`, `heartbeat_timeout_ms 60000`,
+   `pause_before_reconnect_ms 15000`; `connection_timeout_ms 10000`,
+   `server_call_timeout_ms 750`, `max_payload_size 67108864` were already equal).
+   A loaded-but-untuned app (operator ships the `.app.src` env) and an app that is
+   not loaded at all (net_kernel / peer boot before `amqp_dist` loads) now observe
+   the SAME values — no more 1.5× flip depending on load state.
+2. **`default_value/1` is the single source of truth** — documented in the module
+   comment and in the `.app.src` comment ("keep these literals in sync; the m7
+   EUnit asserts the agreement").
+3. **Dead `CONNECTION_TIMEOUT` macro removed** — `?CONNECTION_TIMEOUT` was defined
+   (`parameter(connection_timeout_ms)`) and never used anywhere; the m7 PLAN note
+   about it is closed. `connection_timeout_ms` itself stays an env key (it is in
+   the `.app.src` and has a `default_value/1` clause; the `-define` was the only
+   dead part).
+4. **`max_payload_size` routed through `parameter/1`** — `amqp_dist_node:
+   max_payload_size/0` and `amqp_dist_acceptor:max_payload_size/0` were raw
+   `application:get_env(amqp_dist, max_payload_size, ?AMQP_DIST_MAX_PAYLOAD_DEFAULT)`;
+   now `amqp_dist_acceptor:parameter(max_payload_size)`, with
+   `default_value(max_payload_size) -> ?AMQP_DIST_MAX_PAYLOAD_DEFAULT` added, so
+   the default lives in exactly one place and the key is covered by the same
+   agreement test as the others.
+5. **Tests** — EUnit (79 total, was 68): `m7_env_keys/0` derives the key list from
+   the loaded `.app` env (auto-tracks `.app.src` changes); `m7_app_env_matches_
+   defaults_test` asserts every env key has a `default_value/1` clause AND that the
+   loaded env value equals it (and that `parameter/1` returns the env value when
+   loaded, the fallback when unloaded); `m7_diverging_keys_aligned_test_` pins the
+   three previously-diverging concrete values (45000/60000/15000) plus
+   10000/750/67108864 so a regression is caught by intent; `m7_max_payload_size_
+   agreement_test` pins the node/acceptor `max_payload_size()`
+   agreement (loaded and unloaded). Plus the m2 tests: `m2_getopts_shape_test`,
+   `m2_getopts_dead_controller_test`, `m2_setopts_contract_test`.
+6. **Validation** — EUnit 79/79 + CT 16/16 on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4
+   (see Phase 9 status). Pre-fix: `param(loaded)` vs `param(unloaded)` for the
+   three divergent keys differed (30000 vs 45000, 45000 vs 60000, 3500 vs 15000 —
+   reproduced empirically on 28.5.0.4 before touching anything).
+
+### Phase 9 status (m7)
+
+| Item | Status |
+|------|--------|
+| `.app.src` env aligned to `default_value/1` (45000/60000/15000) | ✅ done |
+| `default_value/1` = single source of truth (documented both sides) | ✅ done |
+| Dead `CONNECTION_TIMEOUT` macro removed (m7 note closed) | ✅ done |
+| `max_payload_size/0` routed through `parameter/1` + `default_value(max_payload_size)` | ✅ done |
+| EUnit: `m7_env_keys` + env/defaults agreement + diverging-key pin + max_payload agreement (79 total) | ✅ done |
+| CT 16/16 green on 26/27/28 (no carrier behavior change; suite re-verified) | ✅ done |
+| Full matrix green (26/27/28, EUnit 79/79 + CT 16/16) | ✅ done |
+
+### Phase 9 status (m2)
+
+| Item | Status |
+|------|--------|
+| `getopts/2` returns `{ok, []}` instead of `[]` (user-facing `net_kernel:getopts/2` shape) | ✅ done |
+| `getopts_fun` wrapper guards a dead/incorrect controller (`{error, enotsup}`, no crash) | ✅ done |
+| `setopts/2` `ok`/`{error,{badopts,_}}` contract kept (matches `inet_tcp_dist:setopts/2` and `net_kernel:setopts_on_listen/2`'s `ok` match) | ✅ done |
+| EUnit: `m2_getopts_shape` + `m2_getopts_dead_controller` + `m2_setopts_contract` (79 total) | ✅ done |
+| OTP-expert grounding (no `mf_getopts` non-empty-list site; `[]` shape dead; setopts `ok` contract) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5/27.3.4.15/28.5.0.4 kernel sources,
+re-verified 2026-09-15): `parameter/1` is `application:get_env(amqp_dist, Param,
+default_value(Param))`, so a non-tuned key behaves differently when the `.app` is
+loaded (env present) vs not (fallback). The three divergent keys were introduced
+independently: the `.app.src` env is from 2022 (`d3fc050`, v5.0.0 env), while
+`default_value/1`'s heartbeat clauses (60000/45000) predate it and were only
+halved in `.app.src` for the dist heartbeat cadence — nothing re-synced them;
+`pause_before_reconnect_ms` similarly 3500 (env) vs 15000 (default). Pre-fix
+empirical proof on 28.5.0.4: `application:load(amqp_dist)` then
+`amqp_dist_acceptor:parameter(heartbeat_period_ms)` = 30000 (the env) vs
+`unload` then = 45000 (the fallback); same for 45000/60000 and 3500/15000. The
+m7 fix makes the two identical, and the EUnit suite pins the agreement for every
+env key (including future keys, via `application:get_key(amqp_dist, env)`).
+
+The m2 half of this phase is grounded in the same OTP-expert pass:
+`dist_util`'s only `mf_getopts` invocation is the `con_loop` `{getopts, Opts}`
+handler (26 `dist_util.erl:660-666` / 28 `:667-673`) — it forwards the caller's
+option list verbatim and relays the reply unexamined, and **no OTP component ever
+calls `Mod:getopts` qualified** (full-tree grep of kernel+erts: only the
+`inet6_tcp_dist` delegation and inet's `GenSocketMod:getopts` for the esock API,
+neither of which touches a dist module). So the only observer of the old bare `[]`
+was a user's `net_kernel:getopts/2` (spec `{ok, OptionValues} | {error, Reason}`,
+26 `:2537-2545` / 28 `:3102-3110`, relayed via `opts_node` → con_loop → unexamined
+reply). By contrast `Mod:setopts/2` IS called directly once — by
+`net_kernel:setopts_on_listen/2` (26 `:2466-2474` / 28 `:3020-3028`), which
+pattern-matches `ok` and otherwise returns the raw value (aborting the whole
+`net_kernel:setopts(new, Opts)` op) — so setopts/2 returning a bare `ok` (as we do)
+is exactly the reference behavior, and rejecting `active|deliver|packet` with
+`{error,{badopts,_}}` is what `inet_tcp_dist:setopts/2` (26 `inet_tcp_dist.erl:
+624-629`) does. `getopts/2 -> {ok, []}` is therefore both legal and shape-correct.
 
 ---
 
