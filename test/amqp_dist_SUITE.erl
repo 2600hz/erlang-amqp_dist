@@ -549,7 +549,7 @@ t5_introspect(Config) ->
             Map = assert_ok_result(wait_result(IntroRes, ?RESULT_TIMEOUT), [Log]),
             Controllers = [P || P <- Map, maps:get(initial_call, P) =:= {amqp_dist, dist_cntrlr_setup, 1}],
             TickHandlers = [P || P <- Map, maps:get(initial_call, P) =:= {amqp_dist, dist_cntrlr_tick_handler, 1}],
-            InputHandlers = [P || P <- Map, maps:get(initial_call, P) =:= {amqp_dist, dist_cntrlr_input_setup, 3}],
+            InputHandlers = [P || P <- Map, maps:get(initial_call, P) =:= {amqp_dist, dist_cntrlr_input_setup, 5}],
             ct:log("t5 introspect: ~p", [Map]),
             true = length(Controllers) >= 1,
             true = length(TickHandlers) >= 1,

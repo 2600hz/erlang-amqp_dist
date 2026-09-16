@@ -267,9 +267,34 @@ handle_call(_Msg, _From, State) ->
 
 %% @private
 
-handle_cast(tick, #{phase := handshake, node := Node} = State) ->
-    ?LOG_INFO("connected to ~s", [Node]),
-    handle_cast(tick, State#{phase => connected});
+%% m6 (PLAN.md): net_kernel ticks a connection owner from the moment it
+%% is registered -- connecting side at Mod:setup spawn, accepting side at
+%% accept_pending/mark_pending -- i.e. well BEFORE the dist handshake
+%% completes (net_kernel.erl handle_info(tick) broadcasts to every pid in
+%% conn_owners: 26.2.5:1192-1206 / 27.3.4.15:1620-1634 / 28.5.0.4:1637-1651;
+%% owner registration is pre-handshake on both sides). mf_tick itself is
+%% con_loop-gated (dist_util send_tick 26:1156/27:1157/28:1163), but the
+%% messages pile up in the owner mailbox during the handshake and are
+%% drained the instant con_loop starts. In this carrier the connected-phase
+%% flip is delegated to the asynchronously-spawned input handler
+%% (dist_cntrlr_input_setup -> amqp_dist_node:receiver/2), so a piled-up
+%% tick cast that beat the receiver call used to hit the handshake clause
+%% below and flip phase => connected WITHOUT a receiver -- subsequent peer
+%% data fell into the unhandled-info catch-all and was silently dropped
+%% while net_kernel still reported the node connected (dead data path).
+%% It also let the init-phase fall through to publish(keep_alive), injecting
+%% a frame into the pre-handshake channel.
+%%
+%% OTP-expert grounded resolution: a pre-connected tick is a best-effort,
+%% idempotent keepalive hint (dist_util need_to_tick/4 26:1194-1200 /
+%% 27:1195-1201 / 28:1201-1207) -- it is never a state transition, never
+%% fatal on arrival, and nothing is lost by dropping it because net_kernel
+%% re-ticks every net_ticktime interval and the first connected-phase tick
+%% resumes keepalive. Ignore and stay put; `handshake_complete` /
+%% `{receiver, _}` are the ONLY paths to phase `connected`.
+handle_cast(tick, #{phase := Phase} = State)
+  when Phase =:= init; Phase =:= handshake ->
+    {noreply, State};
 
 handle_cast(tick, State) ->
     {_Result, Size} = publish(keep_alive, State),

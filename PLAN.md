@@ -61,12 +61,38 @@ the constant `3`; EUnit 68/68, CT 16/16 incl. new `t10_dist_listen_false`). See 
 and M5 sections, "M4 fix approach (Phase 8)" / "M5 fix approach (Phase 8)" and "Phase 8
 status (M4+M5)" below.
 
-Remaining open: the minor items **m2, m3, m4, m5, m6, m1** (getopts shape, delivery
-guarantees, encoding overhead, teardown, handshake tick state machine, and the
-net_setuptime-consistent handshake timeouts; m1 does **not** block the carrier),
-which are robustness/performance nits rather than correctness breaks.
+**Phase 9 — m7/m2 are complete and green on OTP 26/27/28** (the `.app.src` env
+defaults now agree with `default_value/1` (45000/60000/15000; `default_value/1` is the
+single source of truth, dead `CONNECTION_TIMEOUT` macro dropped, `max_payload_size`
+routed through `parameter/1`); `getopts/2` returns the OTP shape `{ok, []}` /
+`{error, enotsup}` instead of `[]`; EUnit 79/79, CT 16/16). See the m7 and m2
+sections, "m7 fix approach (Phase 9)" / "m2 fix approach (Phase 9)" and the Phase 9
+status tables below.
 
-Completed along the way (see their sections below): **m7 — `.app.src` env defaults
+**Phase 10 — m6 is complete and green on OTP 26/27/28** (the handshake/init tick
+cast is now IGNORED — never a phase transition — and the `handshake_complete` frame
+serializes the async input-handler registration so `con_loop` can never start before
+the receiver exists; the "tick flips to connected with no receiver" race is dead;
+EUnit 82/82, CT 16/16). See the m6 section and "Phase 10 status (m6)" below.
+
+Remaining open: the minor items **m3, m4, m5, m1** (delivery guarantees,
+encoding overhead, teardown, and the net_setuptime-consistent handshake timeouts;
+m1 does **not** block the carrier), which are robustness/performance nits rather
+than correctness breaks.
+
+Completed along the way (see their sections below): **m6 — a tick cast during
+`init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
+receiver), and the handshake-complete frame serializes the async input-handler
+registration so `con_loop` can never start before the receiver is in place** —
+the "ticks during handshake" race is dead. OTP-expert grounded (dist_util
+`send_tick`/`need_to_tick` hint semantics; net_kernel broadcasts ticks to every
+`conn_owners` pid from owner registration, well before handshake completion;
+reference carriers defer them in the mailbox with no per-node phase to corrupt).
+EUnit 82/82 + CT 16/16 on OTP 26/27/28 (CT `t5_introspect` updated for the new
+`dist_cntrlr_input_setup/5` arity). See "m6 fix approach (Phase 10)" and "Phase
+10 status (m6)" below.
+
+Also completed along the way: **m7 — `.app.src` env defaults
 now agree with `default_value/1` in `amqp_dist_acceptor`** (the three divergent
 keys `heartbeat_period_ms`/`heartbeat_timeout_ms`/`pause_before_reconnect_ms` are
 aligned to 45000/60000/15000, `default_value/1` is the single source of truth,
@@ -118,7 +144,7 @@ Legend:
 | m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall |
 | m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) |
 | m5 | m | teardown | `close/1` no-op; acceptor not linked to net_kernel |
-| m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver |
+| m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver — **fixed (Phase 10): pre-connected ticks ignored (init/handshake guard); handshake_complete serializes input-handler registration** |
 | m7 | m | config | `.app.src` env defaults disagree with `default_value/1` — **fixed (Phase 9)** |
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
 
@@ -1211,6 +1237,13 @@ model. Validate with `init:stop()` while nodes are connected.
 
 ## m6 — `handle_cast(tick, phase = handshake)` flips to connected with no receiver
 
+> **Phase 10 status: fixed.** The handshake/init tick cast is now ignored
+> (never a phase transition), and the handshake-complete frame serializes
+> the async input-handler registration so `con_loop` can never start before
+> `phase => connected` + a receiver exist. The write-up below stays as
+> history; "m6 fix approach (Phase 10)" / "Phase 10 status (m6)" supersede
+> the open caveats.
+
 Where to look:
 
 - `src/amqp_dist_node.erl` ~line 154: `handle_cast(tick, #{phase := handshake, ...})`
@@ -1225,6 +1258,96 @@ Why it matters:
 
 Caveats: verify tick sources (`amqp_dist:tick_fun` → `TickHandler ! tick`); decide
 whether ticks during handshake should be ignored or queued.
+
+### m6 fix approach (Phase 10)
+
+1. **The race is real (OTP-expert grounded, 26.2.5/27.3.4.15/28.5.0.4).** net_kernel
+   ticks a connection owner from the moment it is registered — connecting side right
+   after `Mod:setup/5` returns, accepting side at `accept_pending`/`mark_pending` —
+   i.e. well BEFORE the dist handshake completes (`handle_info(tick)` broadcasts
+   `{Kernel, tick}` to every pid in `conn_owners`: 26:1192-1206 / 27:1620-1634 /
+   28:1637-1651; owner-registration sites are pre-handshake on both sides). `mf_tick`
+   itself is strictly con_loop-gated (`send_tick` 26:1156 / 27:1157 / 28:1163;
+   `send_aux_tick` 26:1206 / 27:1207 / 28:1213), but the `{Kernel, tick}` messages
+   PILED UP in the owner mailbox during the handshake and are drained the instant
+   `con_loop` starts. In this carrier the connected-phase flip is delegated to the
+   asynchronously-spawned input handler (`dist_cntrlr_input_setup` →
+   `amqp_dist_node:receiver/2`), so a piled-up tick cast that beat the receiver call
+   hit the old `handle_cast(tick, #{phase := handshake})` clause — logging
+   "connected to ~s" and flipping `phase => connected` WITHOUT a receiver. Peer data
+   delivered as `{data, Pid, Data}` then fell into the unhandled-info catch-all
+   (silent data-path death while net_kernel still reports the node connected); in
+   `init` phase the same cast fell through to `publish(keep_alive)` and injected a
+   frame into the pre-handshake channel.
+2. **Ignore pre-connected ticks.** The OTP-blessed semantic of a tick is a
+   best-effort, idempotent keepalive HINT — `send_tick`/`need_to_tick/4`
+   (26:1194-1200 / 27:1195-1201 / 28:1201-1207) skips writing when nothing needs
+   ticking, and a tick is never a state transition, fatal only if the transport
+   WRITE itself fails or the peer is proven unresponsive (`net_tick_timeout` /
+   `{send_net_tick_failed, _}`). The reference carrier has no per-node phase to
+   corrupt: its handshake→`connection/1`→`con_loop` is one process, so stray ticks
+   sit harmlessly in the mailbox until the connection is up. We mirror that: a
+   guard clause `handle_cast(tick, #{phase := Phase}) when Phase =:= init;
+   Phase =:= handshake -> {noreply, State}` discards the hint — nothing is lost
+   because net_kernel re-ticks every net_ticktime interval and the first
+   connected-phase tick resumes keepalive. Never queue (queued ticks would need
+   ordering/draining semantics across c4_recover for zero benefit), never
+   phase-transition on a tick, never publish keep_alive pre-handshake.
+3. **Close the race at the source — serialized `handshake_complete`.**
+   `dist_cntrlr_setup_loop`'s `{handshake_complete, Node, DHandle}` clause now
+   mirrors the reference erts dist-socket path (`inet_epmd_socket.erl:142-166`):
+   spawn the input handler, register it as the `dist_ctrl_input_handler`, deliver
+   `DHandle`, and WAIT for the input handler to signal that `amqp_dist_node:
+   receiver/2` has COMPLETED (phase => connected, receiver set) before replying to
+   the `f_handshake_complete` caller — so `connection/1` proceeds to `con_loop`
+   only after the receiver exists. This restores the reference serialization
+   "con_loop starts after connected" that the async input-handler spawn broke;
+   the amqp_dist_node guard remains the primary defense.
+4. **Note on `/5` arity.** `dist_cntrlr_input_setup` gained the `Sync` ref and the
+   `Controller` pid (now `/5`); the CT `t5_introspect` initial-call matcher was
+   updated accordingly. The output loop, data path, and `dist_ctrl_put_data`
+   flow are unchanged.
+5. **Tests** — EUnit (82 total, was 79): `m6_tick_ignored_in_init_phase_test`
+   (tick in `init` → `{noreply, State}`, phase STAYS `init`, no state change),
+   `m6_tick_ignored_in_handshake_phase_test` (the exact m6 regression: tick in
+   `handshake` → phase stays `handshake`, untouched), `m6_tick_keepalive_
+   preserved_in_connected_phase_test` (connected-phase tick still routes through
+   `publish/2`/keepalive; CT `t4_idle` remains the real-broker guard for the
+   keepalive write). These drive the exported `handle_cast/2` callback directly
+   with crafted states (no broker needed), the same technique as the M3 recv stub.
+   CT 16/16 unchanged + `t5_introspect` arity fix.
+6. **Validation** — EUnit 82/82 + CT 16/16 on OTP 26.2.5 / 27.3.4.15 /
+   28.5.0.4 (all green). Pre-fix: `handle_cast(tick, #{phase := handshake})`
+   returned `{noreply, #{phase => connected, ...}}` and the CT `t5_introspect`
+   input-handler matcher (`dist_cntrlr_input_setup/3`) no longer matched.
+
+### Phase 10 status (m6)
+
+| Item | Status |
+|------|--------|
+| `handle_cast(tick)` guard: `init`/`handshake` ignored (`{noreply, State}`, no phase flip, no keep_alive publish) | ✅ done |
+| Connected-phase tick keepalive path preserved | ✅ done |
+| `handshake_complete` serializes input-handler registration (spawn → dist_ctrl_input_handler → wait for receiver/2 done → reply → con_loop) | ✅ done |
+| `dist_cntrlr_input_setup/5` (+ Sync ref/Controller pid; CT `t5_introspect` matcher updated) | ✅ done |
+| EUnit: `m6_tick_ignored_in_init` + `m6_tick_ignored_in_handshake` + `m6_tick_keepalive_preserved` (82 total) | ✅ done |
+| CT 16/16 green on 26/27/28 (incl. `t4_idle` keepalive + `t5_introspect` arity) | ✅ done |
+| Full matrix green (26/27/28, EUnit 82/82 + CT 16/16) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5 / 27.3.4.15 / 28.5.0.4 kernel +
+erts sources, live VMs; see "m6 fix approach (Phase 10)" step 1-3 for the
+citations): `mf_tick` call sites are exclusively `send_tick` / `send_aux_tick`
+inside `con_loop` (strictly post-handshake-complete), but net_kernel BROADCASTS
+`{Kernel, tick}` to every `conn_owners` pid from owner registration — both sides
+register well before the handshake completes, so the messages are in flight during
+the handshake and drained the instant `con_loop` starts. The reference
+`inet_tcp_dist`/`inet_epmd_socket` carrier has no per-node phase to corrupt (one
+process runs handshake→`con_loop`; stray ticks sit in the mailbox; `need_to_tick`
+skips the write when idle), and its dist-socket path SERIALIZES the input-handler
+registration inside the `f_handshake_complete` frame (`inet_epmd_socket.erl:142-166`:
+spawn input handler → `dist_ctrl_input_handler` → reply `handshake_complete` → then
+output handler; con_loop starts only after). The `handshake_complete` barrier is
+this carrier's restoration of that serialization; the ignore guard is the
+defense-in-depth mirror of the reference hint semantics.
 
 ## m7 — Configuration defaults disagree between `.app.src` and `default_value/1`
 

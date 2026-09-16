@@ -34,7 +34,7 @@
 %% internal exports
 
 -export([dist_cntrlr_setup/1
-        ,dist_cntrlr_input_setup/3
+        ,dist_cntrlr_input_setup/5
         ,dist_cntrlr_tick_handler/1
         ]).
 
@@ -622,20 +622,41 @@ dist_cntrlr_setup_loop(Pid, TickHandler, Sup) ->
             %% amqp_dist_node must agree
             ok = amqp_dist_node:handshake_complete(Pid, Node),
 
-            From ! {Ref, ok},
             %% Handshake complete! Begin dispatching traffic...
-
-            %% We use separate process for dispatching input. This
-            %% is not necessary, but it enables parallel execution
-            %% of independent work loads at the same time as it
-            %% simplifies the the implementation...
+            %%
+            %% m6 (PLAN.md): net_kernel ticks a connection owner from the
+            %% moment it is registered (well before this point) and those
+            %% `{Kernel, tick}` messages pile up in our mailbox during the
+            %% whole handshake; con_loop drains them the instant it starts
+            %% (send_tick -> tick_fun -> dist_cntrlr_tick_handler ->
+            %% amqp_dist_node:cast(tick)). The connected-phase flip is done
+            %% asynchronously by the input handler below (receiver/2), so a
+            %% piled-up tick cast used to be able to beat the receiver call
+            %% and hit amqp_dist_node's OLD handshake tick clause (phase =>
+            %% connected WITHOUT a receiver -- silent data-path death).
+            %%
+            %% The amqp_dist_node handshake-tick guard is the primary fix; this
+            %% barrier closes the race at the source by making this handshake-
+            %% complete frame SERIALIZE the input-handler registration the way
+            %% the reference carriers do. The reference erts dist socket path
+            %% (inet_epmd_socket.erl:142-166) spawns the input handler, sets
+            %% dist_ctrl_input_handler, and only then replies to the
+            %% f_handshake_complete caller -- so con_loop (which the caller
+            %% runs next) can never start before the receiver is registered.
+            %% We mirror exactly that: spawn, register, deliver DHandle, wait
+            %% for the input handler to signal that amqp_dist_node:receiver/2
+            %% has COMPLETED (phase => connected, receiver set), and only then
+            %% reply to call_ctrlr so connection/1 proceeds to con_loop.
+            Controller = self(),
+            Sync = make_ref(),
             InputHandler = spawn_opt(?MODULE, dist_cntrlr_input_setup,
-                                     [DHandle, Pid, Sup],
+                                     [DHandle, Pid, Sup, Sync, Controller],
                                      [link] ++ ?DIST_CNTRL_COMMON_SPAWN_OPTS),
 
             ok = erlang:dist_ctrl_input_handler(DHandle, InputHandler),
-
-            InputHandler ! DHandle,
+            InputHandler ! {DHandle, Sync},
+            receive Sync -> ok end,
+            From ! {Ref, ok},
 
             %% From now on we execute on normal priority
             process_flag(priority, normal),
@@ -645,12 +666,15 @@ dist_cntrlr_setup_loop(Pid, TickHandler, Sup) ->
             dist_cntrlr_setup_loop(Pid, TickHandler, Sup)
     end.
 
-dist_cntrlr_input_setup(DHandle, Pid, _Sup) ->
+dist_cntrlr_input_setup(DHandle, Pid, _Sup, Sync, Controller) ->
     %% Ensure we don't try to put data before registerd
     %% as input handler...
     receive
-        DHandle ->
+        {DHandle, Sync} ->
             amqp_dist_node:receiver(Pid, self()),
+            %% m6 barrier: receiver/2 has completed (phase => connected,
+            %% receiver set); release the controller so con_loop can start.
+            Controller ! Sync,
             dist_cntrlr_input_loop(DHandle, Pid)
     end.
 

@@ -840,6 +840,67 @@ m3_non_flat_delivery_rejected_test() ->
     ok.
 
 %% ------------------------------------------------------------------
+%% m6 - a tick during handshake must NOT flip the phase to connected
+%% ------------------------------------------------------------------
+%%
+%% net_kernel ticks a connection owner from the moment it is registered
+%% (connecting side at Mod:setup spawn, accepting side at
+%% accept_pending/mark_pending -- both well before the dist handshake
+%% completes; net_kernel.erl handle_info(tick) broadcasts to every pid
+%% in conn_owners 26:1192-1206 / 27:1620-1634 / 28:1637-1651). mf_tick
+%% itself is con_loop-gated (dist_util send_tick 26:1156 / 27:1157 /
+%% 28:1163) but the `{Kernel, tick}` messages PILE UP in the owner
+%% mailbox during the handshake and are drained the instant con_loop
+%% starts. In this carrier the connected-phase flip is delegated to the
+%% asynchronously-spawned input handler (dist_cntrlr_input_setup ->
+%% amqp_dist_node:receiver/2), so a piled-up tick cast could beat the
+%% receiver call and the OLD handshake tick clause would flip phase =>
+%% connected WITHOUT a receiver -- subsequent peer data fell into the
+%% unhandled-info catch-all (silent data-path death while net_kernel
+%% still reported the node connected); in init it also leaked a
+%% keep_alive frame into the pre-handshake channel.
+%%
+%% The OTP-blessed semantic (OTP-expert grounded): a pre-connected tick
+%% is a best-effort idempotent keepalive HINT (dist_util
+%% need_to_tick/4 -- skipped when nothing needs ticking, never a state
+%% transition, fatal only if the transport write itself fails). A tick
+%% during handshake is therefore IGNORED. amqp_dist_node cannot be
+%% instantiated without a broker (init opens a channel), so we drive the
+%% exported handle_cast/2 callback directly with crafted states -- the
+%% same technique as the M3 recv stub.
+%% ------------------------------------------------------------------
+
+m6_tick_ignored_in_init_phase_test() ->
+    State = #{phase => init, sent => 0},
+    {noreply, State1} = amqp_dist_node:handle_cast(tick, State),
+    %% Phase must stay init: a tick is NEVER a connected transition
+    ?assertEqual(init, maps:get(phase, State1)),
+    State1 = State,   % and no other state change
+    ok.
+
+m6_tick_ignored_in_handshake_phase_test() ->
+    State = #{phase => handshake, sent => 0, node => 'peer@host'},
+    {noreply, State1} = amqp_dist_node:handle_cast(tick, State),
+    %% The m6 regression: the old clause logged "connected to peer@host"
+    %% and flipped phase => connected (without a receiver). Now it must
+    %% stay handshake, untouched.
+    ?assertEqual(handshake, maps:get(phase, State1)),
+    State1 = State,
+    ok.
+
+m6_tick_keepalive_preserved_in_connected_phase_test() ->
+    %% The connected-phase tick path must still be live: it returns a
+    %% noreply, keeps phase connected, and goes through publish/2 (the
+    %% keepalive frame send itself is exercised by the CT idle case
+    %% t4_idle on a real broker; here heartbeat => false exercises the
+    %% no-heartbeat publish stub so no broker channel is required).
+    State = #{phase => connected, sent => 5, heartbeat => false},
+    {noreply, State1} = amqp_dist_node:handle_cast(tick, State),
+    ?assertEqual(connected, maps:get(phase, State1)),
+    ?assertEqual(5, maps:get(sent, State1)),
+    ok.
+
+%% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
 
