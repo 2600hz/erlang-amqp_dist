@@ -680,7 +680,7 @@ code_change(_OldVsn, State, _Extra) ->
 
 -spec encode(term()) -> kz_term:ne_binary().
 encode(Term) ->
-    base64:encode(term_to_binary(Term)).
+    term_to_binary(Term).
 
 %% C2 (PLAN.md): the only decode boundary for untrusted broker payloads.
 %% `safe` forbids atom/fun/ref/export-entry CREATION (i.e. the atom-table
@@ -689,6 +689,16 @@ encode(Term) ->
 %% whose decoded payload exceeds max_payload_size() (the broker's
 %% frame_max is per-frame, not per-message -- bodies are reassembled
 %% across frames, so the carrier must cap message size itself).
+%%
+%% m4 (PLAN.md): the pre-m4 envelope wrapped every ETF-encoded dist
+%% frame in base64 (~1.33-1.54x wire overhead + 2-3 extra copies each
+%% way, incl. the acceptor's discovery heartbeat pings). The ETF
+%% term_to_binary/1 encoding is ALREADY self-delimiting (a length
+%% prefix + term structure; no term embeds an unescaped framing byte,
+%% and a truncated body fails the decode), so the frame boundary that
+%% the base64 text encoding provided is preserved by the broker's own
+%% per-message framing. The wire format is now raw
+%% term_to_binary(term) / binary_to_term(bin, [safe]); base64 is gone.
 %%
 %% Pre-auth AMQP deliveries are decoded with this function on every
 %% phase (init/handshake/connected). Legitimate frames need no new
@@ -702,7 +712,7 @@ encode(Term) ->
 %% basic.deliver handlers.
 -spec decode(binary()) -> term().
 decode(Bin) ->
-    binary_to_term(base64:decode(Bin), [safe]).
+    binary_to_term(Bin, [safe]).
 
 %% C2: envelope decoder used by the basic.deliver handlers. Bounded
 %% decode (`max_payload_size` cap) with the OTP `safe` option: no atoms,
@@ -710,6 +720,12 @@ decode(Bin) ->
 %% payload. Returns {ok, Term} or _Bad; _Bad is treated by the deliver
 %% handlers as "drop frame / tear the connection down" (decode_fail/2)
 %% -- mirroring dist_util's fail-closed handling of malformed frames.
+%%
+%% m4 (PLAN.md): the raw (non-base64) ETF envelope. A truncated or
+%% corrupt body raises badarg from binary_to_term (fail closed), exactly
+%% as a base64-decoding failure did pre-m4; a legitimate frame decodes
+%% with ~25-50% less wire traffic (base64's 4/3 expansion is gone) and
+%% no base64 copy. See encode/1 and decode/1 for the m4 rationale.
 -spec decode_frame(binary()) -> {ok, term()} | badarg.
 decode_frame(Payload) ->
     decode_frame(Payload, max_payload_size()).
@@ -718,7 +734,7 @@ decode_frame(Payload, Max)
   when byte_size(Payload) > Max ->
     badarg;
 decode_frame(Payload, _Max) ->
-    try binary_to_term(base64:decode(Payload), [safe]) of
+    try binary_to_term(Payload, [safe]) of
         Term -> {ok, Term}
     catch
         error:badarg -> badarg

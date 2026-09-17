@@ -121,7 +121,7 @@ Start some nodes
 - =amqp_dist_node=
   - started after a node handshake is completed
   - handles inter-node message passing
-  - Erlang terms are encoded using term_to_binary and base64 encoding before publishing
+  - Erlang terms are encoded using =term_to_binary= (raw ETF, no base64 wrap since m4) before publishing
 ** Failure modes
 - Broker down: all nodes disconnected
   - KAZOO architecture already has handles for this too

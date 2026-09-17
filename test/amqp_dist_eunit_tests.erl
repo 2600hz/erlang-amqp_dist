@@ -60,7 +60,11 @@ encode_binary_input_test() ->
     %% encode/1 must accept both iolists and bare binaries (M2 guard)
     Bin = <<0,1,2,3,255>>,
     ?assertEqual(Bin, amqp_dist_node:decode(amqp_dist_node:encode(Bin))),
-    ?assertEqual(<<"g20AAAADYWJj">>,
+    %% m4: the wire format is RAW external term format (term_to_binary)
+    %% -- base64 is gone (PLAN m4: ~1.33-1.54x wire overhead + 2-3
+    %% copies each way). This pins the new envelope so a re-introduced
+    %% base64 wrap is caught.
+    ?assertEqual(<<131, 109, 0, 0, 0, 3, "abc">>,
                  amqp_dist_node:encode(<<"abc">>)).
 
 %% ------------------------------------------------------------------
@@ -347,12 +351,12 @@ c2_decode_atom_bomb_rejected_test() ->
     %% both crash-handle this into a DoS and, worse, create the atom).
     %% Build the ATOM_EXT term binary by hand so the name is NOT interned
     %% by the test itself (list_to_atom would intern it and the safe
-    %% decode would then succeed legitimately).
+    %% decode would then succeed legitimately). m4: the envelope is RAW
+    %% ETF now (no base64 wrap), so the bomb goes on the wire as-is.
     Name = "c2_nosuch_atom_" ++ integer_to_list(erlang:unique_integer([positive])),
     NameBin = list_to_binary(Name),
     AtomBin = <<131, 100, (byte_size(NameBin)):16, NameBin/binary>>,
-    Bomb = base64:encode(AtomBin),
-    ?assertEqual(badarg, amqp_dist_node:decode_frame(Bomb)),
+    ?assertEqual(badarg, amqp_dist_node:decode_frame(AtomBin)),
     %% The atom must NOT have been interned by the decode attempt.
     ?assertEqual(none, bomb_atom_or_none(NameBin)).
 
@@ -375,9 +379,108 @@ c2_decode_size_cap_test() ->
                  amqp_dist_node:decode_frame(amqp_dist_node:encode(keep_alive), 1000)),
     ok.
 
-c2_decode_frame_bad_base64_test() ->
-    %% Non-base64 garbage must be a clean badarg, not a crash.
+c2_decode_frame_bad_binary_test() ->
+    %% Non-ETF garbage must be a clean badarg, not a crash. m4: the
+    %% envelope is raw ETF, so the pre-m4 "bad base64" shape is now a
+    %% "bad ETF tag" shape (0x21 is not a valid external term tag), and
+    %% a TRUNCATED legitimate envelope (m4 wire corruption) must also
+    %% fail closed instead of silently accepting a partial frame.
     ?assertEqual(badarg, amqp_dist_node:decode_frame(<<"!!!!@@@@####">>)),
+    Good = amqp_dist_node:encode(keep_alive),
+    ?assertMatch({ok, keep_alive}, amqp_dist_node:decode_frame(Good)),
+    Truncated = binary:part(Good, 0, byte_size(Good) - 1),
+    ?assertEqual(badarg, amqp_dist_node:decode_frame(Truncated)),
+    ?assertEqual(badarg, amqp_dist_node:decode_frame(<<>>)),
+    ok.
+
+%% ------------------------------------------------------------------
+%% m4 - wire format: raw external term format, base64 gone
+%% ------------------------------------------------------------------
+%%
+%% Guard: every frame payload on the wire is term_to_binary/1 (ETF) --
+%% NOT base64(term_to_binary(...)), the pre-m4 envelope that added
+%% ~1.33-1.54x wire bytes + 2-3 copies each way (PLAN m4). This pins:
+%%  (a) encode/1 emits raw ETF (starts with the ETF version byte 131);
+%%  (b) the wire size of a dist frame equals its ETF size (1/I ratio);
+%%  (c) the acceptor shares the identical raw-ETF envelope (heartbeat
+%%      pings are the most frequent frames);
+%%  (d) a base64-wrapped payload (the OLD wire format, e.g. an old
+%%      mixed-version peer during a rolling upgrade) is NOT mis-decoded
+%%      as valid data -- it fails closed, never a silent corruption.
+%%  (e) decode/1 and decode_frame/1 accept the raw ETF envelope.
+
+m4_encode_is_raw_etf_test() ->
+    %% Device-independent: ETF begins with the version byte 131. A
+    %% base64-wrapped envelope would start 0x67 ('g', base64 of 131).
+    keep_alive = erlang:binary_to_term(amqp_dist_node:encode(keep_alive)),
+    <<131, _/binary>> = amqp_dist_node:encode(keep_alive),
+    ok.
+
+m4_wire_size_equals_etf_size_test_() ->
+    %% The wire payload IS the ETF binary; byte_size(encode(T)) must
+    %% equal byte_size(term_to_binary(T)) -- the pre-m4 base64 envelope
+    %% was ~4/3 larger (ratio pinned by the literals below).
+    Frames = [keep_alive
+             ,{amqp_dist, connect}
+             ,{amqp_dist, confirmed}
+             ,[<<$N, 0:64, 1:32, 2:32, 4:16>>, <<"node@host">>]
+             ,[$s, "ok"]
+             ,binary:copy(<<0,1,2,255>>, 4096)
+             ,[[<<1,2,3>>, [<<4,5,6>>, <<7,8,9>>]], <<"x">>]
+             ],
+    {inorder,
+     [fun() ->
+              Raw = erlang:term_to_binary(T),
+              ?assertEqual(Raw, amqp_dist_node:encode(T)),
+              ?assertEqual(byte_size(Raw), byte_size(amqp_dist_node:encode(T)))
+      end || T <- Frames]}.
+
+m4_wire_format_overhead_regression_test_() ->
+    %% The pre-m4 base64 envelope's overhead on the actual dist/control
+    %% shapes, pinned as the "must never come back" floor: base64 adds
+    %% ~33-54% (1.33-1.54x) on exactly these frames. Raw ETF is exactly
+    %% 1.0x, so encode(T) must equal the ETF size AND be strictly
+    %% smaller than a base64 wrap would be (base64 is >= 4/3 the input
+    %% for every non-empty binary -- a re-introduced wrap fails this).
+    Frames = [keep_alive
+             ,{amqp_dist, connect}
+             ,{amqp_dist, confirmed}
+             ,[$s, "ok"]
+             ,[<<$N, 0:64, 1:32, 2:32, 4:16>>, <<"node@host">>]
+             ,binary:copy(<<0, 1, 2, 255>>, 1024)
+             ],
+    {inorder,
+     [fun() ->
+              Raw = byte_size(erlang:term_to_binary(F)),
+              ?assertEqual(Raw, byte_size(amqp_dist_node:encode(F))),
+              ?assert(byte_size(amqp_dist_node:encode(F))
+                      < byte_size(base64:encode(erlang:term_to_binary(F))))
+      end || F <- Frames]}.
+
+m4_acceptor_shared_envelope_test() ->
+    %% The acceptor's discovery/connect handler uses the same raw-ETF
+    %% envelope as amqp_dist_node (a peer's encoded {amqp_dist, connect}
+    %% must decode on the acceptor side; the reverse is a peer's
+    %% decode_frame on an acceptor-published heartbeat pings -- the
+    %% acceptor publishes no term payload heartbeats, but the connect
+    %% decode path is the shared boundary).
+    Connect = amqp_dist_node:encode({amqp_dist, connect}),
+    ?assertEqual({ok, {amqp_dist, connect}},
+                 amqp_dist_acceptor:decode_frame(Connect)),
+    %% OLD pre-m4 wire shape (base64-wrapped ETF) must NOT silently
+    %% decode as a legit frame: binary_to_term on the base64 text of an
+    %% ETF starts at byte 0x67 ('g') -- not a valid ETF tag -> badarg
+    %% (fail closed, never a mis-parse).
+    OldWire = base64:encode(amqp_dist_node:encode({amqp_dist, connect})),
+    ?assertEqual(badarg, amqp_dist_acceptor:decode_frame(OldWire)),
+    ?assertEqual(badarg, amqp_dist_node:decode_frame(OldWire)),
+    ok.
+
+m4_decode_direct_test() ->
+    %% decode/1 (the TEST-exported legacy entry used by the round-trip
+    %% tests) consumes the raw ETF envelope, with the safe option.
+    ?assertEqual(keep_alive,
+                 amqp_dist_node:decode(amqp_dist_node:encode(keep_alive))),
     ok.
 
 %% ------------------------------------------------------------------

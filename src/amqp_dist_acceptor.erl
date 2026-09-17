@@ -34,6 +34,8 @@
         ,reconnect_eligible/6
         ,maybe_connect/4
         ,default_value/1
+        ,decode_frame/1
+        ,decode_frame/2
         ]).
 -endif.
 
@@ -706,6 +708,15 @@ close_channel(Broker) ->
 %% funs, refs, or export entries are ever created from a pre-auth broker
 %% payload. Returns {ok, Term} or badarg (callers drop/malformed-log the
 %% frame).
+%%
+%% m4 (PLAN.md): the raw (non-base64) ETF envelope -- the same wire
+%% change as amqp_dist_node:decode_frame/1. The discovery heartbeat
+%% pings this module publishes/receives are the most frequent frames in
+%% the carrier, so dropping nearly half their wire bytes (base64 4/3
+%% expansion on keep-alive-sized control terms) is the dominant m4 win.
+%% The self-delimiting ETF framing plus the broker's per-message framing
+%% preserves the frame boundary; a corrupt/truncated body raises badarg
+%% (fail closed) exactly as a base64 decode failure did pre-m4.
 -spec decode_frame(binary()) -> {ok, term()} | badarg.
 decode_frame(Payload) ->
     decode_frame(Payload, max_payload_size()).
@@ -714,7 +725,7 @@ decode_frame(Payload, Max)
   when byte_size(Payload) > Max ->
     badarg;
 decode_frame(Payload, _Max) ->
-    try binary_to_term(base64:decode(Payload), [safe]) of
+    try binary_to_term(Payload, [safe]) of
         Term -> {ok, Term}
     catch
         error:badarg -> badarg

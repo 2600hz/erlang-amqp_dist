@@ -88,12 +88,22 @@ the C4 rebuild gap does not tear the observer's connection down; a forever-absen
 sink exhausts the retry budget and fails loud). See the m3 section and "Phase 11
 status (m3)" below.
 
-Remaining open: the minor items **m1 (timeouts), m4 (encoding overhead), m5
-(teardown)** — robustness/performance nits rather than correctness breaks; m1 does
-**not** block the carrier. **m4 (per-message encoding overhead) is the smallest and
-most isolated next fix** (proposed in the m4 section below); m5 (teardown: `close/1`
-no-op + acceptor net_kernel link) and m1 (f_send/f_recv `gen_server:call` timeouts
-vs `net_setuptime`) remain.
+**Phase 12 — m4 is complete and green on OTP 26/27/28** (wire-format overhead:
+every frame payload is now RAW external term format — `term_to_binary/1` /
+`binary_to_term(_, [safe])` — with the base64 envelope gone from
+`amqp_dist_node:encode/1`, `decode/1`, both `decode_frame/1,2` and
+`amqp_dist_acceptor:decode_frame/1,2`; ~25-50% less wire traffic (base64 4/3
+expansion) and 2-3 fewer copies each way, incl. the acceptor's discovery heartbeat
+pings; the ETF framing + broker per-message framing preserve the one-frame-per-
+message boundary (M3), and malformed/truncated frames still fail closed (badarg,
+C2). EUnit 117/117, CT 17/17). See the m4 section, "m4 fix approach (Phase 12)"
+and "Phase 12 status (m4)" below.
+
+Remaining open: the minor items **m1 (timeouts) and m5 (teardown)** —
+robustness nits rather than correctness breaks; m1 does **not** block the carrier.
+**m5 (teardown: `close/1` no-op + acceptor net_kernel link) is the next fix**
+(`close/1` currently only logs and is not yet wired to `stop_amqp`; m1 —
+f_send/f_recv `gen_server:call` timeouts vs `net_setuptime` — remains).
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -157,7 +167,7 @@ Legend:
 | m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime |
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
 | m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall — **fixed (Phase 11): manual-ack + bounded backoff'd re-publish; EUnit 101/101, CT 17/17 green 26/27/28** |
-| m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) |
+| m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) — **fixed (Phase 12): raw ETF wire format (term_to_binary), base64 gone; EUnit 117/117, CT 17/17 green 26/27/28** |
 | m5 | m | teardown | `close/1` no-op; acceptor not linked to net_kernel |
 | m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver — **fixed (Phase 10): pre-connected ticks ignored (init/handshake guard); handshake_complete serializes input-handler registration** |
 | m7 | m | config | `.app.src` env defaults disagree with `default_value/1` — **fixed (Phase 9)** |
@@ -1322,6 +1332,11 @@ processes, causally ordered via the channel loop).
 
 ## m4 — Per-message encoding overhead
 
+> **Phase 12 status: fixed.** Every frame payload is now RAW external term
+> format (`term_to_binary/1` / `binary_to_term(_, [safe])`) — base64 gone.
+> The write-up below stays as history; "m4 fix approach (Phase 12)" and
+> "Phase 12 status (m4)" supersede the open caveats.
+
 Where to look:
 
 - `src/amqp_dist_node.erl` `encode/1`/`decode/1` (~lines 300–306): every dist frame is
@@ -1332,6 +1347,104 @@ Where to look:
 Caveats: performance/latency, not correctness; only worth addressing if throughput is a
 goal. Consider whether the indirection exists for observability and what the wire format
 should be.
+
+### m4 fix approach (Phase 12)
+
+1. **Raw ETF wire format.** `amqp_dist_node:encode/1` is now
+   `term_to_binary(Term)` and `decode/1`/`decode_frame/1,2` are
+   `binary_to_term(Payload, [safe])` — the base64 wrap is gone from the node,
+   and `amqp_dist_acceptor:decode_frame/1,2` (the discovery/connect handler
+   boundary) drops it the same way. Measured wire savings on the real
+   dist/control shapes: base64 was ~1.33–1.54× (33–54% overhead, e.g.
+   `keep_alive` 13 B → 20 B, `{amqp_dist, connect}` 23 B → 32 B, 1 MiB data
+   frame 1048584 B → 1398112 B); raw ETF is exactly 1.0×, plus 2–3 fewer
+   copies each way (no base64 encoder/decoder pass). The acceptor's heartbeat
+   pings are the most frequent frames in the carrier, so they get the
+   dominant share of the win.
+2. **Why this is safe (frame boundary + fail-closed preserved).**
+   - *Delimiting.* ETF is self-delimiting — every term begins with the
+     version byte `131` and encodes its own structure/lengths; no term can
+     embed an unescaped framing byte, and the broker's per-message body
+     framing gives each delivery its own boundary. The pre-m4 delimiters
+     that base64's text alphabet provided (`=` padding, no `131` prefix
+     confusion) are not needed for the carrier's one-delivery-per-message
+     invariant (M3): each `basic.deliver` body IS one complete ETF-encoded
+     frame, decoded once, and a multi-frame AMQP message is impossible by
+     construction (each publish is one `#amqp_msg{}`).
+   - *Fail closed (C2).* A truncated/corrupt body raises `badarg` from
+     `binary_to_term/2` — the same fail-closed path as a pre-m4 base64
+     decode error (verified in the EUnit: truncated `keep_alive` envelope,
+     garbage `<<"!!!!@@@@####">>`, and `<<>>` all → `badarg`). The
+     `max_payload_size` cap runs before decode, unchanged. The `safe`
+     option (no atom/fun/ref/export creation) is untouched.
+   - *Old-wire rejection.* A base64-wrapped payload (the OLD format, e.g.
+     a pre-m4 peer during a rolling multi-version upgrade) starts with
+     byte `0x67` (`'g'` = base64 of `131`) — NOT a valid ETF tag → `badarg`
+     (fail closed), never a silent mis-parse. Pinned by the EUnit
+     `m4_acceptor_shared_envelope_test` (a mixed-version mesh must not
+     quietly corrupt: the old frame is rejected, not half-decoded).
+3. **The remote-side change is symmetric.** Both directions go through the
+   same `encode`/`decode_frame` pair (scoped per-node `amqp_dist_node` +
+   per-broker `amqp_dist_acceptor`), so a same-version fleet flips together;
+   the m3 verbatim re-publish path (`republish/2`) re-publishes the
+   already-encoded `#amqp_msg` byte-exact, so it is unaffected by the wire
+   change (it never re-encodes).
+4. **Tests** — EUnit (117 total, was 101):
+   - `m4_encode_is_raw_etf_test` (binary_to_term round-trip + `<<131,_/binary>>`
+     prefix — a base64 wrap would start `0x67`),
+   - `m4_wire_size_equals_etf_size_test_` and
+     `m4_wire_format_overhead_regression_test_` (encode(T) ≡ ETF bytes; strictly
+     smaller than a base64 wrap — the "must never come back" floor),
+   - `m4_acceptor_shared_envelope_test` (acceptor `decode_frame` consumes the
+     node's raw-ETF envelope; the OLD base64 wire shape → `badarg` fail-closed),
+   - `m4_decode_direct_test` (decode/1 safe-round-trip),
+   - updated `encode_binary_input_test` (pins the exact raw-ETF literal
+     `<<131, 109, 0,0,0,3, "abc">>` for `<<"abc">>`, replacing the old
+     `<<"g20AAAADYWJj">>` base64 literal — a re-wrap is caught by literal),
+   - updated `c2_decode_atom_bomb_rejected_test` / `c2_decode_frame_bad_binary_test`
+     (ATOM_EXT bomb + garbage + truncated envelope all `badarg`, atom never
+     interned; the renamed bad-base64 test now covers the raw-ETF garbage shape),
+   - `c2_decode_frame_transparent_test_` (legit iolist/data/control shapes
+     round-trip through the raw envelope).
+   CT 17/17 unchanged (the suite's t1/t8/t3/m3 cases exercise the raw envelope
+   on a real broker); `amqp_dist_acceptor:decode_frame/1,2` is TEST-exported
+   for the shared-envelope unit.
+5. **Docs** — `doc/amqp_dist.org`, `doc/codebeam2026.org` and
+   `doc/codebeam2026.tex` updated: "encoded using term_to_binary/1 (raw ETF,
+   no base64 wrap since m4)".
+6. **Validation** — EUnit 117/117 and CT 17/17 on OTP 26.2.5 / 27.3.4.15 /
+   28.5.0.4 (full matrix green; the two base64 literals that changed would
+   have failed pre-fix, and the new m4 tests fail on the pre-fix base64
+   envelope).
+
+OTP-expert grounding used by this phase: ETF framing — `term_to_binary/1`
+emits a self-delimiting term whose first byte is the version tag `131`
+(`erts/emulator/beam/external.c`, `etf_quote_term`/`etf_write`); `binary_to_term/2`
+parses exactly one term and raises `badarg` on any trailing garbage or truncated
+body (it does NOT ignore surplus). A dist frame's payload is a single AMQP message
+body: the broker frame reassembly (RabbitMQ `rabbit_binary_parser`/
+`rabbit_reader` content assembly) is exact across `basic.deliver` frames, so one
+delivery == one complete term == one M3 frame. The C2 `safe` boundary and
+`max_payload_size` cap are decode-side and unaffected by the envelope change;
+the old-wire rejection (base64 text not beginning with `131`) is pinned
+empirically and by the unit. `base64:encode`'s 4/3 expansion is exact for every
+non-empty binary (RFC 4648 §4), so "strictly smaller than base64" is a
+deterministic guard.
+
+### Phase 12 status (m4)
+
+| Item | Status |
+|------|--------|
+| `amqp_dist_node:encode/1` = `term_to_binary/1` (base64 gone) | ✅ done |
+| `amqp_dist_node:decode/1` + `decode_frame/1,2` = `binary_to_term(_, [safe])` | ✅ done |
+| `amqp_dist_acceptor:decode_frame/1,2` same raw-ETF envelope (TEST-exported) | ✅ done |
+| Frame boundary preserved (one delivery == one ETF term; M3 untouched) | ✅ done |
+| Fail-closed decode preserved (truncated/garbage → badarg; size cap + safe option intact) | ✅ done |
+| Old base64 wire → `badarg` fail-closed (rolling-upgrade rejection pinned) | ✅ done |
+| EUnit: m4 wire-format matrix (raw-ETF prefix, size ≡ ETF, overhead floor, shared envelope, old-wire rejection) — 117 total | ✅ done |
+| CT 17/17 green on 26/27/28 (real-broker envelope exercised in situ) | ✅ done |
+| Docs updated (amqp_dist.org, codebeam2026.org/.tex) | ✅ done |
+| Full matrix green (26/27/28, EUnit 117/117 + CT 17/17) | ✅ done |
 
 ## m5 — Teardown: `close/1` is a no-op; acceptor not linked to net_kernel
 

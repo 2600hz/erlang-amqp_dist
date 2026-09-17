@@ -254,10 +254,12 @@ do_role("t8_security", [_UnknownNode, WaitMs, ReadyProbe, AttackDone, EvilName, 
 %% The hostile publisher: from a raw AMQP connection, publish onto the
 %% shared "amq.headers" exchange (a) evil discovery heartbeats --
 %% correlation_id = shape-invalid EvilName, (b) an ATOM_EXT atom-bomb
-%% payload body (base64 = term_to_binary of a never-interned atom -- the
-%% pre-C2 decoder would intern it), and (c) a forged {amqp_dist, connect}
-%% with EvilName toward a node queue (QueueBin). All must be dropped by
-%% the acceptor without a crash and without interning the names.
+%% payload body (raw ETF = term_to_binary of a never-interned atom --
+%% m4: the carrier envelope is now raw ETF, so the bomb goes on the
+%% wire as-is, not base64-wrapped; the pre-C2 decoder would intern it),
+%% and (c) a forged {amqp_dist, connect} with EvilName toward a node
+%% queue (QueueBin). All must be dropped by the acceptor without a
+%% crash and without interning the names.
 do_role("t8_attack", [QueueBin, EvilName, BombName]) ->
     BombNameBin = list_to_binary(BombName),
     AtomBombBin = <<131, 100, (byte_size(BombNameBin)):16, BombNameBin/binary>>,
@@ -285,7 +287,7 @@ do_role("t8_attack", [QueueBin, EvilName, BombName]) ->
            Ch, #'basic.publish'{exchange = <<"amq.headers">>,
                                 routing_key = <<>>},
            #amqp_msg{props = EvilProps,
-                     payload = base64:encode(AtomBombBin)}),
+                     payload = AtomBombBin}),
     %% Forged connect toward the observer (best-effort routing key: the
     %% headers-exchange frames above are the actual attack surface; the
     %% node-queue connect path is additionally covered by the unit
@@ -295,7 +297,7 @@ do_role("t8_attack", [QueueBin, EvilName, BombName]) ->
                                  routing_key = list_to_binary(QueueBin)},
             #amqp_msg{props = #'P_basic'{correlation_id = list_to_binary(EvilName),
                                          reply_to = <<"fake_remote_q">>},
-                      payload = base64:encode(AtomBombBin)}),
+                      payload = AtomBombBin}),
     timer:sleep(500),
     catch amqp_connection:close(Conn),
     #{published_evil_heartbeats => 5

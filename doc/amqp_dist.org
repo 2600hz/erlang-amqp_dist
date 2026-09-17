@@ -198,4 +198,4 @@ Once the handshake is completed, messages between nodes can begin. While not nec
 
 For data from the local node to send to the remote node, =erlang:dist_ctrl_get_data(DHandle)= will be called and if data is returned, =amqp_dist_node:send/2= will take care of publishing the data to the correct remote node's AMQP queue (as the routing key).
 
-Arbitrary Erlang terms are encoded using =base64:encode(term_to_binary(Term))= for sending and decoded in reverse.
+Arbitrary Erlang terms are encoded using =term_to_binary/1= -- the raw external term format (ETF) -- for sending and decoded in reverse with =binary_to_term/2= (+ the =safe= option), so the wire bytes are exactly the ETF encoding with no extra envelope (~33-54% less traffic than the pre-m4 =base64(term_to_binary(Term))= wrap). Each AMQP message carries exactly one complete ETF-encoded dist frame; a truncated or corrupt body is a =badarg= (fail closed).
