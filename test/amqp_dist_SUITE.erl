@@ -30,6 +30,8 @@
 %%   t11_m3_returns             m3: bounded basic.return retry survives
 %%                                  handshake race + C4 rebuild gap; a
 %%                                  forever-unroutable sink fails loud
+%%   t12_net_kernel_stop        m5: net_kernel terminate -> Mod:close ->
+%%                                  acceptor torn down, VM survives
 -module(amqp_dist_SUITE).
 -compile(export_all).
 -compile(nowarn_export_all).
@@ -80,6 +82,7 @@ all() ->
     ,t9_recovery
     ,t10_dist_listen_false
     ,t11_m3_returns
+    ,t12_net_kernel_stop
     ].
 
 suite() ->
@@ -1242,6 +1245,48 @@ atom_or_string_to_filename(T) when is_list(T) ->
 to_string(T) when is_atom(T) -> atom_to_list(T);
 to_string(T) when is_list(T) -> T;
 to_string(T) when is_integer(T) -> integer_to_list(T).
+
+%% ------------------------------------------------------------------
+%% m5 (Phase 13) - t12_net_kernel_stop: teardown via Mod:close/1
+%% ------------------------------------------------------------------
+%%
+%% net_kernel:terminate/2 calls Mod:close(Listen) on every
+%% non-`no_network` shutdown (net_kernel.erl 28.5.0.4:1375-1392); the
+%% pre-m5 amqp_dist:close/1 only logged, so the acceptor (not linked to
+%% net_kernel) outlived distribution and kept its broker connections,
+%% discovery queue and node map alive. This case drives the REAL kernel
+%% teardown path on a peer: the peer boots a normal amqp_dist node with
+%% a broker connection, waits for discovery, then terminates its
+%% distribution the way net_sup stops it (supervisor:terminate_child
+%% kernel_sup net_sup -- the same terminate_child
+%% erl_distribution:stop/0 uses, minus the delete_child, so the VM
+%% survives and the acceptor's link target vanishes). The peer role
+%% asserts its own VM survived and the acceptor is GONE.
+%%
+%% NOTE (OTP-expert, verified on 28.5.0.4): net_kernel:terminate/2's
+%% close loop then calls Mod:close with the #fake_socket{} for each
+%% listener. Our close/1 stops the acceptor (registered name); the
+%% accept loop (linked to the acceptor? no -- it MONITORS it, C1) sees
+%% the acceptor 'DOWN' with reason normal and calls accept_loop ->
+%% ensure_acceptor -> ensure_started ... but the accept loop itself is
+%% a net_kernel child in #listen.accept; it exits when we terminate
+%% net_sup. So no post-shutdown restart race. The acceptor's terminate/2
+%% runs stop_amqp on every broker connection it owns.
+%% ------------------------------------------------------------------
+t12_net_kernel_stop(Config) ->
+    {Name, Res} = peer_name(Config, "m5t"),
+    {P, Log, _} = start_peer(Config, Name, "m5_net_kernel_stop",
+                             [integer_to_list(?SETTIME)],
+                             cfg(Config, default), Res),
+    try
+        Map = assert_ok_result(wait_result(Res, ?RESULT_TIMEOUT), [Log]),
+        true = maps:get(vm_survived, Map),
+        true = maps:get(acceptor_gone, Map),
+        ct:log("t12_net_kernel_stop: (m5) close/1 teardown: ~p", [Map]),
+        ok
+    after
+        kill_peers([P])
+    end.
 
 %% ------------------------------------------------------------------
 %% Config / host helpers

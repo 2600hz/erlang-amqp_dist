@@ -99,11 +99,22 @@ message boundary (M3), and malformed/truncated frames still fail closed (badarg,
 C2). EUnit 117/117, CT 17/17). See the m4 section, "m4 fix approach (Phase 12)"
 and "Phase 12 status (m4)" below.
 
-Remaining open: the minor items **m1 (timeouts) and m5 (teardown)** —
-robustness nits rather than correctness breaks; m1 does **not** block the carrier.
-**m5 (teardown: `close/1` no-op + acceptor net_kernel link) is the next fix**
-(`close/1` currently only logs and is not yet wired to `stop_amqp`; m1 —
-f_send/f_recv `gen_server:call` timeouts vs `net_setuptime` — remains).
+**Phase 13 — m5 is complete and green on OTP 26/27/28** (`close/1` no-op is gone:
+net_kernel's `Mod:close(Listen)` hook now stops the acceptor by registered name —
+best-effort, dead-acceptor tolerant — so a net_kernel/kernel distribution shutdown
+tears down the acceptor's broker connections/heartbeats/discovery queue/node map
+instead of leaving them publishing into the blue; the acceptor's `handle_call(stop)`
+gained the explicit-reply 3-tuple so `gen_server:call` sees `ok` (not an exiting
+`{normal,...}`). EUnit 120/120, CT 18/18 incl. new `t12_net_kernel_stop` (a real
+peer terminates its net_sup the way kernel stops distribution; the VM survives and
+the acceptor is gone and stays gone). See the m5 section, "m5 fix approach
+(Phase 13)" and "Phase 13 status (m5)" below.
+
+Remaining open: the minor item **m1 (timeouts)** — a robustness nit rather than a
+correctness break; m1 does **not** block the carrier (f_send/f_recv
+`gen_server:call` timeouts vs `net_setuptime` — recommended `infinity` /
+`net_kernel:connecttime()` per the m1 OTP-expert grounding below; the 5 s default
+can fire before the 7 s OTP setup timer on a slow broker).
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -168,7 +179,7 @@ Legend:
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
 | m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall — **fixed (Phase 11): manual-ack + bounded backoff'd re-publish; EUnit 101/101, CT 17/17 green 26/27/28** |
 | m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) — **fixed (Phase 12): raw ETF wire format (term_to_binary), base64 gone; EUnit 117/117, CT 17/17 green 26/27/28** |
-| m5 | m | teardown | `close/1` no-op; acceptor not linked to net_kernel |
+| m5 | m | teardown | `close/1` no-op; acceptor not linked to net_kernel | **fixed (Phase 13): `close/1` stops the acceptor (registered name, best-effort); `handle_call(stop)` replies `ok`; EUnit 120/120, CT 18/18 incl. `t12_net_kernel_stop` green 26/27/28** |
 | m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver — **fixed (Phase 10): pre-connected ticks ignored (init/handshake guard); handshake_complete serializes input-handler registration** |
 | m7 | m | config | `.app.src` env defaults disagree with `default_value/1` — **fixed (Phase 9)** |
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
@@ -1105,10 +1116,12 @@ Caveats / things to validate:
 
 ## m1 — 5 s default gen_server timeouts inside the handshake path
 
-> **Not yet fixed.** See "m7 fix approach (Phase 9)" for the one m7-adjacent
-> timeout change already made (`max_payload_size` now routes through
-> `parameter/1`; `CONNECTION_TIMEOUT` dead macro removed). The OTP-expert
-> grounding below was re-verified while working m7/m2 and is authoritative.
+> **Not yet fixed.** The last remaining open item (all C/M/m fixes except m1
+> are landed through Phase 13). See "m7 fix approach (Phase 9)" for the one
+> m7-adjacent timeout change already made (`max_payload_size` now routes
+> through `parameter/1`; `CONNECTION_TIMEOUT` dead macro removed). The
+> OTP-expert grounding below was re-verified while working m7/m2 and is
+> authoritative.
 
 Where to look:
 
@@ -1448,6 +1461,10 @@ deterministic guard.
 
 ## m5 — Teardown: `close/1` is a no-op; acceptor not linked to net_kernel
 
+> **Phase 13 status: fixed.** `close/1` now stops the acceptor on
+> net_kernel shutdown; see "m5 fix approach (Phase 13)" and "Phase 13 status
+> (m5)" below. The write-up below stays as history.
+
 Where to look:
 
 - `src/amqp_dist.erl` `close/1` (~line 197): only logs
@@ -1464,6 +1481,100 @@ Why it matters:
 Caveats: decide the shutdown ordering (stop heartbeats → cancel consumers → close
 channels → close connections) and who owns it; the existing `stop_amqp` machinery is the
 model. Validate with `init:stop()` while nodes are connected.
+
+### m5 fix approach (Phase 13)
+
+1. **`close/1` stops the acceptor** — `amqp_dist:close(#fake_socket{name = _})`
+   now does `whereis(amqp_dist_acceptor)` and, when a pid is registered,
+   `amqp_dist_acceptor:stop(Pid)` (the same bounded, explicit-reply stop/1 the
+   API exports), wrapped in a catch that tolerates `noproc`/`badarg` (a dead or
+   just-died acceptor is "already shut down"). The `_Other` catch-all returns
+   `ok` so nothing net_kernel can throw at `Mod:close/1` ever crashes the
+   shutdown. OTP grounding: net_kernel calls `Mod:close/1` exactly twice in a
+   node's lifetime — on a failed listen (`start_protos_listen` set_node error,
+   `net_kernel.erl` 28.5.0.4:2650-2695) and from `net_kernel:terminate/2` on
+   every non-`no_network` shutdown (`28.5.0.4:1375-1392`, `26.2.5:940-962` —
+   `Mod:close(Listen)` for each `#listen{}`). The reference carriers close their
+   listen socket (detach from the network); this carrier's AMQP analogue is to
+   stop the acceptor, whose `terminate/2` already runs `stop_amqp` on every
+   broker connection it owns (the C1 machinery: cancel heartbeat → cancel
+   consume → close channel → close connection), so the discovery queue,
+   consumers, heartbeats and node map all go with it. The stop is by
+   registered name because the `#fake_socket` may carry a different pid than
+   the currently-registered acceptor (e.g. after a C1 self-healing restart) and
+   the listening-side socket is deliberately opaque.
+2. **`handle_call(stop)` replies `ok`** — the acceptor's `stop` handler returns
+   the 3-tuple `{stop, normal, ok, State}` instead of the 2-tuple
+   `{stop, normal, State}`. Verified on OTP 28 (gen_server.erl
+   `handle_msg`, `{ok, {stop, Reason, Reply, NState}}` with `after reply`): a
+   2-tuple stop from a `handle_call` does NOT reply, and because the stop
+   reason `normal` is not a tolerated `shutdown` reason, the caller's
+   `gen_server:call/3` exits `{normal, {gen_server,call,_}}` when the exit
+   signal beats the reply (checked empirically: 2-tuple → `{'EXIT',{normal,
+   ...}}`, 3-tuple → clean `hi` reply). `amqp_dist:close/1` needs the caller-
+   visible `ok` so the shutdown path never sees a spurious exit from its own
+   cleanup call.
+3. **No accept-loop restart race** — the accept loop MONITORS the acceptor
+   (C1) while the acceptor links `Kernel` (`init`); on a real distribution
+   shutdown (net_sup termination) the accept loop is a `#listen.accept` child
+   and is terminated with the rest of net_sup, and `net_kernel` itself is
+   gone, so the monitor-'DOWN'-triggered `accept_loop` self-heal has no
+   surviving listener to restart into — no post-shutdown re-registration
+   (pinned by `t12_net_kernel_stop`'s "stays gone" wait).
+4. **Tests** — EUnit (120 total, was 117):
+   `m5_close_no_acceptor_test` (close/1 with no registered acceptor is a clean
+   `ok`), `m5_close_stops_acceptor_test` (a real `amqp_dist_acceptor:start/2`
+   is stopped by `close/1`; the registered name becomes `undefined` and the
+   process exits `normal`), `m5_close_other_shape_noop_test` (`undefined` /
+   any non-`#fake_socket` Listen shape → `ok`). CT (18 total, was 17):
+   `t12_net_kernel_stop` — a real amqp_dist peer boots normally (broker
+   connection + acceptor up), then terminates its distribution the way kernel
+   stops it (`supervisor:terminate_child(kernel_sup, net_sup)` — the same
+   terminate_child `erl_distribution:stop/0` uses, without delete_child so
+   the VM survives); the peer role asserts its own VM is still alive after
+   `net_kernel:terminate/2` ran `Mod:close`, that the acceptor registered name
+   is `undefined` (and STAYS undefined across a settle wait — no C1-style
+   restart), and reports it. Pre-fix: `close/1` only logged, so the acceptor
+   outlived net_kernel and kept its broker connection/heartbeats running.
+5. **Validation** — EUnit 120/120 + CT 18/18 on OTP 26.2.5 / 27.3.4.15 /
+   28.5.0.4 (full matrix; the `t12` case depends on the real broker like the
+   rest of the CT suite).
+
+### Phase 13 status (m5)
+
+| Item | Status |
+|------|--------|
+| `close/1` stops the acceptor by registered name (best-effort, dead-tolerant) | ✅ done |
+| `handle_call(stop)` explicit-reply `{stop, normal, ok, State}` (caller sees `ok`, no `{normal,...}` exit) | ✅ done |
+| EUnit: `m5_close_no_acceptor` + `m5_close_stops_acceptor` + `m5_close_other_shape_noop` (120 total) | ✅ done |
+| CT: `t12_net_kernel_stop` (real net_sup termination → acceptor gone + stays gone, VM survives; 18 total) | ✅ done |
+| Full matrix green (26/27/28, EUnit 120/120 + CT 18/18) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5/27.3.4.15/28.5.0.4 kernel + stdlib
+sources, verified on 28.5.0.4): `Mod:close(Listen)` call sites —
+`net_kernel:terminate/2` `lists:foreach(fun(#listen{listen=Listen,module=Mod}) ->
+Mod:close(Listen) end, State#state.listen)` (26:940-962 / 28:1375-1392, guarded by
+`Reason =/= no_network`) and the listen-failure path `set_node(Node, Creation)`
+`_ -> Mod:close(Socket)` (26:2119-2140 / 28:2657-2678). `net_kernel` is a
+gen_server child of net_sup (kernel_sup child; `-sname` boot), and `net_sup`
+terminates it on shutdown with `{shutdown,_}` — a reason `net_kernel:terminate/2`
+treats as a normal shutdown, running the close loop (our exit-signal experiments:
+`exit(net_kernel, normal)` and `exit(net_kernel, {shutdown,_})` are both swallowed
+by the trapped exits with NO termination (net_kernel only stops on a `stop`
+request or a listen/accept-exit `no_network` throw); the real stop path is
+`supervisor:terminate_child(kernel_sup, net_sup)`, verified to bring the whole
+dist tree down (`net_kernel` gone, `net_sup` gone, `nodes() = []`) while leaving
+the VM alive). `gen_server`'s stop-with-reply contract (gen_server.erl
+`handle_msg` `{ok, {stop, Reason, Reply, NState}} ... after reply(From, Reply)`):
+the 2-tuple stop form from a `handle_call` never replies and a non-shutdown stop
+reason exits the caller — demonstrated empirically on 28.5.0.4 (2-tuple stop →
+`{'EXIT',{normal,{gen_server,call,[...]}}}`, 3-tuple → `hi`). `erl_distribution:
+stop/0` (`-sname` boot) uses exactly `supervisor:terminate_child(kernel_sup,
+net_sup_dynamic)` (the `-sname` boot registers the static `net_sup` name, so the
+child is `net_sup`; the code path is the same terminate_child). The accept loop's
+C1 `'DOWN'`-restart is monitor-driven, not link-driven, and only runs while an
+`ensure_acceptor` caller (the accept loop) survives — after net_sup termination it
+does not (pinned by the test's settle wait).
 
 ## m6 — `handle_cast(tick, phase = handshake)` flips to connected with no receiver
 

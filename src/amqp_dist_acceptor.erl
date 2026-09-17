@@ -155,7 +155,16 @@ handle_call(state, _From, State) ->
     {reply, State, State};
 
 handle_call(stop, _From, State) ->
-    {stop, normal, State};
+    %% m5: explicit-reply stop with reason `normal`. gen_server only
+    %% replies to a stop returned from handle_call when the tuple is the
+    %% 3-tuple `{stop, Reason, Reply, NewState}` (gen_server.erl
+    %% handle_msg, `{ok, {stop, Reason, Reply, NState}}`); a 2-tuple
+    %% `{stop, normal, State}` makes the CALLER's gen_server:call exit
+    %% `{normal, {gen_server,call,_}}` (verified OTP 28: the `normal`
+    %% stop exit signal beats the reply, and `normal` is not one of the
+    %% tolerated `shutdown` reasons). amqp_dist:close/1 uses the
+    %% caller-visible `ok` reply to confirm the acceptor stopped.
+    {stop, normal, ok, State};
 
 handle_call({acceptor, Acceptor}, _From, State) ->
     {reply, ok, State#{acceptor => Acceptor}};

@@ -830,6 +830,87 @@ m5_creation_fresh_and_in_domain_test() ->
 
 %% ------------------------------------------------------------------
 %% M3 - recv framing: one decoded AMQP delivery == exactly one complete
+
+%% ------------------------------------------------------------------
+%% m5 (Phase 13) - close/1 teardown: net_kernel's Mod:close(Listen) hook
+%% ------------------------------------------------------------------
+%%
+%% net_kernel calls Mod:close/1 exactly twice in a node's lifetime: on a
+%% failed listen (start_protos_listen set_node error, net_kernel.erl
+%% 28.5.0.4:2650-2695) and from net_kernel:terminate/2 on every
+%% non-`no_network` shutdown (28.5.0.4:1375-1392 -- the listener is
+%% Mod:close'd for each #listen{}). The reference carriers close their
+%% listen socket (detaching from the network); this carrier's "socket"
+%% is the #fake_socket{} whose name field carries the acceptor's
+%% registered name, and the AMQP analogue of closing the listener is
+%% stopping the acceptor -- whose terminate/2 tears down every broker
+%% connection/consumer/heartbeat it owns (C1's stop_amqp machinery).
+%%
+%% The stop is best-effort and must never crash the caller (net_kernel
+%% calls Mod:close from terminate/2 and from the listen-failure path;
+%% a crash there would abort the shutdown). A dead/missing acceptor is
+%% fine (already shut down); a live one gets an explicit-reply stop call
+%% (the acceptor's handle_call(stop) returns {stop, normal, ok, State},
+%% so the caller sees `ok` instead of gen_server's
+%% {normal, {gen_server,call,_}} exit -- the 2-tuple stop form does not
+%% reply and the normal stop-exit signal beats the call's no-reply).
+%% Both unit cases start a real acceptor (registered name + terminate/2
+%% cleanup) without a broker.
+
+%% close/1 with the acceptor NOT running is a no-op (no crash, ok).
+m5_close_no_acceptor_test() ->
+    _ = case whereis(amqp_dist_acceptor) of
+            undefined -> ok;
+            P when is_pid(P) ->
+                catch amqp_dist_acceptor:stop(P)
+        end,
+    timer:sleep(50),
+    ?assertEqual(undefined, whereis(amqp_dist_acceptor)),
+    ?assertEqual(ok, amqp_dist:close(test_listen_socket('amqp_dist-not-running'))),
+    ok.
+
+%% close/1 with a live acceptor stops it: the registered name is gone,
+%% and the terminated acceptor ran its broker-connection teardown
+%% (terminate/2 -> stop_amqp; with no broker connections the state map
+%% is just the init state -- the assertion is the acceptor is gone and
+%% the call returned a clean ok).
+m5_close_stops_acceptor_test() ->
+    %% The acceptor's init links "Kernel"; pass the test process so a
+    %% stray crash is observable, and clean up with the same stop/1
+    %% close() uses if the test fails. gen_server:start (not start_link)
+    %% mirrors amqp_dist_acceptor:start/2.
+    Parent = self(),
+    {ok, Pid} = amqp_dist_acceptor:start(Parent, 'm5closetest'),
+    Mon = erlang:monitor(process, Pid),
+    true = is_process_alive(Pid),
+    %% The acceptor's init self-sends 'start', which spawns
+    %% start_connections(); with the default empty connections list that
+    %% is a no-op. Wait for the process to be settled before closing.
+    timer:sleep(50),
+    ?assertEqual(ok, amqp_dist:close(test_listen_socket('m5closetest'))),
+    receive
+        {'DOWN', Mon, process, Pid, normal} -> ok
+    after 5000 ->
+            erlang:error({acceptor_not_stopped, Pid})
+    end,
+    ?assertEqual(undefined, whereis(amqp_dist_acceptor)),
+    ok.
+
+%% close/1 on the raw (non-fake-socket) Listen shapes net_kernel could
+%% hand us is also a no-op (the reference carriers only ever pass their
+%% own socket term; this guards accidental misuse without a crash).
+m5_close_other_shape_noop_test() ->
+    ?assertEqual(ok, amqp_dist:close(undefined)),
+    ?assertEqual(ok, amqp_dist:close(not_a_listen_socket)),
+    ?assertEqual(ok, amqp_dist:close({some, tuple})),
+    ok.
+
+%% The #fake_socket{} record lives in amqp_dist.erl (not the .hrl), so
+%% the EUnit suite builds the raw tuple it would carry -- the shape
+%% amqp_dist:close/1 pattern-matches on. Record layout (amqp_dist.erl):
+%% #fake_socket{read, write, pending, pid, name, mypid}.
+test_listen_socket(Name) ->
+    {fake_socket, 0, 0, 0, self(), Name, self()}.
 %% dist handshake message. Every dist_util f_recv call site is
 %% Recv(Socket, 0, infinity) (verified byte-identical across
 %% 26.2.5/27.3.4.15/28.5.0.4) and parses ONE frame from its single

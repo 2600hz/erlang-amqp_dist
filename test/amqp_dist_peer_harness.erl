@@ -921,6 +921,91 @@ do_role("t4_idle", [WaitMs]) ->
     #{nodes => erlang:nodes(), still_alive => true};
 
 %% ------------------------------------------------------------------
+%% m5_net_kernel_stop WaitMs
+%%
+%% m5 (Phase 13): teardown via net_kernel's Mod:close/1 hook. The role
+%% does NOT wait for a connected dist peer (this is a single-peer case;
+%% the external broker is full of other nodes' multiplexed traffic, so a
+%% dist connection may never form) -- it waits instead for the acceptor
+%% to be up AND to own a live broker connection (the thing close/1 must
+%% tear down), then terminates distribution the way net_sup does when
+%% kernel stops distribution (`-sname` boot => net_sup is a child of
+%% kernel_sup; supervisor:terminate_child(kernel_sup, net_sup) runs the
+%% same terminate_child erl_distribution:stop/0 uses, but WITHOUT
+%% deleting the child so the VM stays alive and the acceptor's
+%% net_kernel link target vanishes, forcing net_kernel:terminate/2 ->
+%% Mod:close(Listen)). Hard asserts:
+%%   - the peer VM itself survives (we are the peer);
+%%   - the amqp_dist_acceptor is GONE: its broker connections, heartbeat
+%%     timers, discovery queue and node map have been torn down with it
+%%     (pre-m5 the acceptor was NOT linked to net_kernel and outlived
+%%     the listener -- close/1 now stops it).
+%% Closing the listener this way must not take the whole VM down: the
+%% accept loop (a net_kernel child in #listen.accept) exits with the
+%% acceptor, but net_kernel is already gone so there is no listen-exit
+%% handler left to turn that into a `no_network` stop.
+%% ------------------------------------------------------------------
+do_role("m5_net_kernel_stop", [WaitMs]) ->
+    %% Wait for the acceptor to be up AND to own a live broker
+    %% connection (init 'start' -> start_connections() -> start_broker
+    %% -> {started,...}: the `connections` state map is populated).
+    {ok, _} = wait_until(
+                fun() ->
+                        case whereis(amqp_dist_acceptor) of
+                            P when is_pid(P) ->
+                                case catch gen_server:call(P, state, 2000) of
+                                    #{connections := Conn} when map_size(Conn) > 0 ->
+                                        {done, ok};
+                                    _ -> pending
+                                end;
+                            _ -> pending
+                        end
+                end, list_to_integer(WaitMs), 500),
+    Pid0 = whereis(amqp_dist_acceptor),
+    true = is_process_alive(Pid0),
+    {Mother, MRef} = spawn_monitor(
+                       fun() ->
+                               KSup = whereis(kernel_sup),
+                               case supervisor:terminate_child(KSup, net_sup) of
+                                   ok -> ok;
+                                   Other -> exit({net_sup_terminate_child_failed, Other})
+                               end
+                       end),
+    Down = receive
+               {'DOWN', MRef, process, Mother, Reason} -> Reason
+           after 15000 ->
+                   timeout
+           end,
+    case Down of
+        normal -> ok;   % spawn_monitor fun completed (returned ok)
+        {net_sup_terminate_child_failed, Other} -> erlang:error(Other);
+        Other -> erlang:error({net_sup_stop_failed, Other})
+    end,
+    %% Give Mod:close -> acceptor:stop -> terminate/2 (stop_amqp) a
+    %% moment, then assert the acceptor is gone -- and stays gone (a C1
+    %% accept-loop self-heal restart would be a bug here: with net_kernel
+    %% terminated there is no listener left to restart into, so the
+    %% registered name must remain undefined).
+    timer:sleep(1000),
+    {ok, _} = wait_until(
+                fun() ->
+                        case whereis(amqp_dist_acceptor) of
+                            undefined -> {done, ok};
+                            _ -> pending
+                        end
+                end, 3000, 250),
+    timer:sleep(500),
+    #{vm_survived => is_process_alive(self())
+     ,acceptor_before => sanitize(Pid0)
+     ,acceptor_after => case whereis(amqp_dist_acceptor) of
+                            undefined -> undefined;
+                            P when is_pid(P) -> sanitize(P)
+                        end
+     ,acceptor_gone => whereis(amqp_dist_acceptor) =:= undefined
+     ,nodes_after => erlang:nodes()
+     };
+
+%% ------------------------------------------------------------------
 %% t9_channel_kill PeerNode WaitMs
 %%
 %% C4: per-node AMQP channel-loss recovery. Wait until the connection

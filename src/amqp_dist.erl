@@ -343,8 +343,44 @@ do_setup(Kernel, Node, Type, MyNode, _LongOrShortNames, SetupTime) ->
 %%
 %% Close a socket.
 %%
-close(Listen) ->
-    ?LOG_INFO("close ~p", [Listen]).
+%% m5 (PLAN.md): net_kernel calls `Mod:close/1` exactly twice in a
+%% node's lifetime -- on a failed listen (set_node error in
+%% start_protos_listen) and from `net_kernel:terminate/2` on every
+%% non-`no_network` shutdown. In this carrier `Listen` is the
+%% #fake_socket{} holding the acceptor's registered name
+%% (#fake_socket.name); the reference carrier closes its listen socket
+%% and thereby detaches from the network -- the AMQP analogue is to stop
+%% the acceptor, whose terminate/2 tears down every broker
+%% connection/consumer/heartbeat it owns (C1's stop_amqp machinery) and
+%% lets the accept loop exit with it. Without this the pre-m5 acceptor
+%% survived net_kernel's shutdown and kept publishing/consuming.
+%%
+%% The stop is by registered name (the #fake_socket may carry a
+%% different pid than the currently-registered acceptor, e.g. after a
+%% C1 self-healing restart), best-effort and bounded: a dead acceptor or
+%% a `noproc` is fine (already shut down); a live acceptor gets an
+%% Explicit-Reply stop call (3-tuple `{stop, normal, Reply, State}`) so
+%% `gen_server:call/3` returns the reply instead of exiting `normal` on
+%% the caller side (verified on OTP 28: a bare 2-tuple `{stop, normal,
+%% State}` makes the caller's gen_server:call exit `{normal,
+%% {gen_server,call,...}}` because the stop reason is not `{shutdown,_}`
+%% and the exit signal beats the reply).
+close(#fake_socket{name = _Name}) ->
+    case whereis(amqp_dist_acceptor) of
+        undefined ->
+            ok;
+        Pid when is_pid(Pid) ->
+            try amqp_dist_acceptor:stop(Pid) of
+                ok -> ok
+            catch
+                exit:noproc -> ok;
+                exit:{noproc, _} -> ok;
+                error:badarg -> ok
+            end,
+            ok
+    end;
+close(_Other) ->
+    ok.
 
 
 split_node([Chr|T], Chr, Ack) -> [lists:reverse(Ack)|split_node(T, Chr, [])];
