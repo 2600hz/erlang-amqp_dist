@@ -75,14 +75,25 @@ serializes the async input-handler registration so `con_loop` can never start be
 the receiver exists; the "tick flips to connected with no receiver" race is dead;
 EUnit 82/82, CT 16/16). See the m6 section and "Phase 10 status (m6)" below.
 
-Remaining open: the minor items **m1 (timeouts), m3 (delivery guarantees), m4
-(encoding overhead), m5 (teardown)** — robustness/performance nits rather than
-correctness breaks; m1 does **not** block the carrier. **m4 (per-message encoding
-overhead) is the smallest and most isolated next fix** and is proposed below (Phase 11).
-Work on m3 (delivery guarantees: manual-ack + `basic.return` bounded retry) is
-**in progress** but not yet landed (branch `m3-delivery-guarantees`); see the "m3 — 
-in-progress implementation" note at the end of the m3 section for the exact current
-state and what remains.
+**Phase 11 — m3 is complete and green on OTP 26/27/28** (delivery guarantees: the
+per-node consumer now uses MANUAL ack (`no_ack=false`, `basic.qos` prefetch 10,
+ack-after-durable-place in every deliver clause) and every `basic.return` enters a
+bounded backoff'd verbatim re-publish (`m3_retry`: init/handshake ≤ 4, connected ≤
+15, backoff capped 800 ms, episode counters reset by `m3_clear`) — the pre-m3
+handshake-stall on a dropped `init`-phase return and the spurious `connected`-phase
+teardown on a single return are both dead; past the bound the node stops FAIL-LOUD
+(`{shutdown,{m3_return_exhausted,...}}`). EUnit 101/101, CT 17/17 incl. new
+`t11_m3_returns` (handshake-race reconnect delivers the returned connect frame;
+the C4 rebuild gap does not tear the observer's connection down; a forever-absent
+sink exhausts the retry budget and fails loud). See the m3 section and "Phase 11
+status (m3)" below.
+
+Remaining open: the minor items **m1 (timeouts), m4 (encoding overhead), m5
+(teardown)** — robustness/performance nits rather than correctness breaks; m1 does
+**not** block the carrier. **m4 (per-message encoding overhead) is the smallest and
+most isolated next fix** (proposed in the m4 section below); m5 (teardown: `close/1`
+no-op + acceptor net_kernel link) and m1 (f_send/f_recv `gen_server:call` timeouts
+vs `net_setuptime`) remain.
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -145,7 +156,7 @@ Legend:
 | M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity — **fixed (Phase 8): `address/0` added, fresh per-boot `Creation`** |
 | m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime |
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
-| m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall — **in progress (uncommitted working tree; manual-ack + bounded return retry; see m3 section)** |
+| m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall — **fixed (Phase 11): manual-ack + bounded backoff'd re-publish; EUnit 101/101, CT 17/17 green 26/27/28** |
 | m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) |
 | m5 | m | teardown | `close/1` no-op; acceptor not linked to net_kernel |
 | m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver — **fixed (Phase 10): pre-connected ticks ignored (init/handshake guard); handshake_complete serializes input-handler registration** |
@@ -1209,21 +1220,22 @@ handshake.
 
 ### m3 — in-progress implementation status (as of 2026-09-17)
 
-> Working tree contains an **uncommitted, in-progress** m3 implementation
-> (branch: none; the `amqp_dist_node.erl` working tree is ahead of HEAD by ~235
-> lines). Current state and what remains:
+> **Phase 11 status: fixed and landed.** All items below are complete and green on
+> OTP 26.2.5 / 27.3.4.15 / 28.5.0.4 (EUnit 101/101, CT 17/17 incl. the new
+> `t11_m3_returns`). The working-tree notes below stay as the implementation
+> history; "Phase 11 status (m3)" supersedes every ⚠ in the list.
 
-**Implemented (working tree, compiles, EUnit 82/82 green on OTP 28):**
+**Implemented (landed, EUnit 101/101 + CT 17/17 green on 26/27/28):**
 
-1. **Manual ack** — `consume_queue/1` now uses `no_ack = false`; `set_prefetch/1`
-   (`basic.qos` `prefetch_count = 10`, `?M3_PREFETCH`) added before `basic.consume`
+1. **Manual ack** — `consume_queue/1` uses `no_ack = false`; `set_prefetch/1`
+   (`basic.qos` `prefetch_count = 10`, `?M3_PREFETCH`) runs before `basic.consume`
    (amqp_client never sends qos and broker default is UNLIMITED in-flight
-   unacked). Every `basic.deliver` clause (init/handshake/connected) now acks the
+   unacked). Every `basic.deliver` clause (init/handshake/connected) acks the
    delivery (`ack/2`, `amqp_channel:cast` after-enqueue / after-deliver), so the
    only remaining silent-loss window is a crash between broker delivery and
    durable placement.
-2. **Bounded `basic.return` retry** — the node's return handler now routes a
-   returned `#'basic.return'{}, #amqp_msg{}` into `m3_retry/2` (backoff'd verbatim
+2. **Bounded `basic.return` retry** — the node's return handler routes a returned
+   `#'basic.return'{}, #amqp_msg{}` into `m3_retry/2` (backoff'd verbatim
    re-publish via `#amqp_msg` re-publish; per-phase bounds:
    `M3_MAX_HANDSHAKE_RETRIES 4` for init/handshake, `M3_MAX_DATA_RETRIES 15` for
    connected; `M3_MAX_BACKOFF_MS 800`; episode tracking via `return_episode`/
@@ -1232,66 +1244,81 @@ handshake.
    bugs (handshake stall on dropped return; connected-phase spurious teardown on a
    single return).
 
-**Test/verification status:**
+**Test/verification status (all ✅ as of Phase 11):**
 
-- ✅ Compiles clean (OTP 28.5.0.4).
-- ✅ EUnit 82/82 green on OTP 28.5.0.4 (existing suite).
-- ⚠ EUnit **not yet extended** for m3: no tests for `return_action/2`,
-  `m3_backoff/1`, `m3_retry/2`, `republish/2`, `ack/2`, episode/clear semantics,
-  manual-ack-before-accounting, or the C4-swap episode-key reset yet.
-- ⚠ CT **not yet extended**: no real-broker `basic.return` test (simultaneous
-  startup handshake not stalling; C4 rebuild gap not tearing the connection; the
-  old "single return kills connected link" regression pinned).
-- ⚠ Not yet run on OTP 26.2.5 / 27.3.4.15.
-- ⚠ `amqp_dist_acceptor` return handler still ignores returns (fine — discovery
-  heartbeats are idempotent; no change planned).
+- ✅ EUnit extended for m3 (101 total, was 82): `return_action/2` phase/bound
+  matrix, `m3_backoff/1` bounds incl. cap, `m3_retry/2` episode bump + fail-loud
+  stop, `republish/2` ok/blocked/dead-channel/no-state, `ack/2` dead-channel
+  tolerance, one-delivery deliver→place→ack order (handshake/connected/keepalive),
+  `m3_republish`/`m3_clear` handler semantics incl. stale-timer drop, post-C4-swap
+  episode reset (`c4_swap/2` drops the old episode keys; `m3_retry/2` defaults to a
+  fresh episode).
+- ✅ CT extended (17 total, was 16): `t11_m3_returns` — (a) a real-broker
+  handshake-race: a connect-mode `amqp_dist_node` publishes against an ABSENT
+  queue (frame returned), the queue appears mid-flight, and the bounded retry
+  delivers the very same `{amqp_dist, connect}` frame again while the node
+  survives; (b) the C4 rebuild gap: the friend force-kills its own per-node
+  channel (server 406), the observer pumps traffic across the window, its
+  connected data path is NOT torn down and rpc flows again after the rebuild;
+  (c) an unroutable sink whose queue never appears exhausts the init retry budget
+  and stops FAIL-LOUD with `{shutdown,{m3_return_exhausted,init,_}}`.
+- ✅ Full matrix green: EUnit 101/101 + CT 17/17 on OTP 26.2.5 / 27.3.4.15 /
+  28.5.0.4.
+- ✅ `amqp_dist_acceptor` return handler still ignores returns (discovery
+  heartbeats are idempotent; no change needed).
 
-**Remaining steps to land m3:**
+**Remaining steps to land m3 (all done):**
 
-1. TEST-export the new pure helpers (`return_action/2`, `m3_backoff/1` — the
-   working tree already does; `republish/2`, `ack/2`, `m3_retry/2` as needed) and
-   add EUnit: `return_action` phase/bound matrix, `m3_backoff` bounds incl. cap,
-   `m3_retry` episode bump + fail-loud stop, `republish` ok/error, `ack/2`
-   tolerance of a dead channel, one-delivery-ack order (deliver → place → ack),
-   post-C4-swap episode reset.
-2. CT `t11_m3_returns`: real broker — (a) simultaneous-start handshake does not
-   stall on a transient return; (b) kill the peer's channel (server 406, reusing
-   `t9_recovery`) and assert the observer's connected data plane is NOT torn down
-   by a spurious return and recovers once the peer's C4 redeclare lands; (c) a
-   genuinely unroutable sink (forever-absent queue) exhausts retries and fails
-   loud.
-3. Run EUnit + CT on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4, commit.
-4. Update this PLAN section (m3 status + OTP-expert grounding, mirroring the Phase
-   1–10 format), the summary table row for m3, and the "Progress" header.
+1. ✅ TEST-exported `return_action/2`, `m3_backoff/1`, `m3_retry/2`, `republish/2`,
+   `ack/2`, `c4_swap/2` and added the EUnit matrix.
+2. ✅ CT `t11_m3_returns` (a/b/c above; raw `amqp_dist_node` instances drive the
+   handshake-race and sink-exhaustion deterministically without net_kernel races;
+   the C4-gap scenario uses two real peers).
+3. ✅ EUnit + CT green on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4; committed.
+4. ✅ This PLAN section updated with the Phase 11 status and OTP-expert grounding;
+   summary-table row and Progress header updated.
 
-**OTP-expert grounding for the implementation (from the Phase 11 otp-expert run):**
-- `basic.return` handler receives `{#'basic.return'{} , #amqp_msg{}}` (2-tuple);
-  the channel stays fully usable after a return (amqp_channel.erl:780-785); the
-  payload is byte-identical to what was published (client reassembly + broker
-  v4.0.x `basic_return` copies the full content; re-verify on other broker
-  versions).
-- `basic.publish` is asynchronous — a publish `call/2` returns `ok` before any
-  return can arrive.
-- Broker returns **unconditionally** for a mandatory publish with no route, and
-  **never re-routes** a returned message when the queue reappears
-  (rabbit_channel.erl:2106-2114, rabbit_exchange.erl:358-366) — re-publishing is
-  the only recovery, and a returned frame was never routed so a successful
-  re-publish cannot double-deliver.
-- Manual ack: delivery tag is in `#'basic.deliver'.delivery_tag` (64-bit);
-  `amqp_channel:cast(Ch, #'basic.ack'{delivery_tag = D, multiple = false})` acks
-  exactly that delivery; amqp_client never sends `basic.qos` (broker default
-  unlimited) so the carrier must bound in-flight unacked itself; `consumer_timeout`
-  (default 30 min, v4.0.x) force-closes a channel that never acks — the ack
-  calls here are per-delivery so that is not a risk.
-- dist_util handshake is **strict**: every recv_* pattern-matches the exact next
-  frame and `?shutdown2`s on anything else; there is no unrecv/carry-over. So the
-  handshake retry is safe only because a **returned** frame was never consumed —
-  the peer is still waiting on it; and the retry must race the per-step setup
-  timer (O(net_setuptime) on a stalled peer) — the 4-retry / ≤2 s handshake budget
-  fits.
-- Same-process return handler + direct consumer: no re-entrancy; both are plain
-  `!` to the node from independent processes, causally ordered via the channel
-  loop (a return cannot overtake a prior deliver).
+### Phase 11 status (m3)
+
+| Item | Status |
+|------|--------|
+| Manual ack: `consume_queue/1` `no_ack=false` + `set_prefetch/1` (`basic.qos` prefetch 10) | ✅ done |
+| `ack/2` after durable placement in every deliver clause (init/handshake/connected) | ✅ done |
+| `m3_retry/2` bounded per-phase backoff'd re-publish (init/handshake ≤ 4, connected ≤ 15, cap 800 ms) | ✅ done |
+| `return_episode`/`return_retries` + `m3_republish`/`m3_clear` timers (stale-timer safe) | ✅ done |
+| Fail-loud stop past the bound (`{shutdown,{m3_return_exhausted,...}}`), never `normal` | ✅ done |
+| `republish/2` unwraps the return 2-tuple; `{error, closed}` via `normalize_send_result` + catch; bare-channel fallback | ✅ done |
+| `c4_swap/2` resets the episode keys (post-rebuild fresh episode) | ✅ done |
+| `return_handler/2`/`stop_node/2` restored + dead-channel-tolerant clauses | ✅ done |
+| EUnit: m3 matrix (return_action/backoff/retry/republish/ack/deliver-ack order/handlers/c4_swap) — 101 total | ✅ done |
+| CT: `t11_m3_returns` (a) handshake-race retry, (b) C4-gap data path survives, (c) sink exhaustion fails loud — 17 total | ✅ done |
+| Full matrix green (26/27/28, EUnit 101/101 + CT 17/17) | ✅ done |
+
+OTP-expert grounding used by this phase (26.2.5 / 27.3.4.15 / 28.5.0.4 kernel
+sources + vendored amqp_client 4.2.1 + RabbitMQ 4.0.x broker checkout): see the
+"OTP-expert grounding" bullets at the end of this m3 section (they were authored
+during the Phase 11 otp-expert run and remain authoritative): `basic.return`
+handler receives `{#'basic.return'{}, #amqp_msg{}}` (2-tuple) and the channel
+stays fully usable after a return (amqp_channel.erl:780-785); the returned payload
+is byte-identical to what was published (client frame reassembly is byte-exact and
+the broker `basic_return` copies the full content); `basic.publish` is asynchronous
+(a publish `call/2` returns `ok` before any return can arrive); the broker returns
+a mandatory publish **unconditionally** when no route exists and **never re-routes**
+it when the queue reappears (rabbit_channel.erl:2106-2114,
+rabbit_exchange.erl:358-366) — re-publishing is the only recovery and a returned
+frame was never routed, so a successful re-publish cannot double-deliver; delivery
+tag is in `#'basic.deliver'.delivery_tag` (64-bit), `amqp_channel:cast(Ch,
+#'basic.ack'{delivery_tag = D, multiple = false})` acks exactly that delivery;
+amqp_client never sends `basic.qos` (broker default unlimited in-flight unacked)
+so the carrier bounds it itself; `consumer_timeout` (default 30 min, v4.0.x)
+force-closes a channel that never acks — the ack calls here are per-delivery so
+that is not a risk; dist_util's handshake is strict (every recv_* pattern-matches
+the exact next frame, no unrecv/carry-over) so the handshake retry is safe only
+because a **returned** frame was never consumed — the peer is still waiting on it —
+and the 4-retry / ≤2 s handshake budget fits inside the per-step setup timer
+(O(net_setuptime) on a stalled peer); the same-process return handler + direct
+consumer has no re-entrancy (both are plain `!` to the node from independent
+processes, causally ordered via the channel loop).
 
 ## m4 — Per-message encoding overhead
 
@@ -1694,6 +1721,7 @@ Harness notes:
 | T5   | —          | ✅ CT (controller/tick/input spawn opts) | `test/amqp_dist_SUITE.erl` |
 | T6   | ✅ no-acceptor / unknown-node fast path | ✅ CT (`is_up`/`select` for peer + unknown nodes) | `test/amqp_dist_eunit_tests.erl` |
 | T7   | ✅ complete (pure EUnit) | n/a | `test/amqp_dist_eunit_tests.erl` |
+| T8   | —          | ⏳ planned — CT `t8_dup_name` (same name on one host: first boots, second fails to boot with "name seems to be in use") | `test/amqp_dist_SUITE.erl` |
 
 `t1_cross_version` was verified green from **both** the OTP 26.2.5 and the OTP
 28.5.0.4 runners (full suite 10/10 on each), and pins the OTP-expert facts above:
@@ -1855,6 +1883,45 @@ Guards `encode/1`/`decode/1` for the working iolist send path (the data side of 
   `/binary` type in bit syntax; the test approximates it with a constant.)
 - This test is the early-warning tripwire for M2 (should a bare binary ever reach the
   send path) and M3 (should chunk boundaries ever merge/leak).
+
+### T8. Duplicate node name on the same host (same-name nodes refuse the second boot)
+
+Status: ⏳ **planned** — new CT case `t8_dup_name` in `test/amqp_dist_SUITE.erl`
+(no code change expected; pins the reference-carrier parity behavior below).
+
+- Start two amqp_dist nodes with the **same** `-name foo@host` on the same machine:
+  - the **first** node boots normally (acceptor listens, heartbeat declared, node alive —
+    exactly the inet_tcp behavior);
+  - the **second** node must **fail to boot** — mirroring the default `inet_tcp` message
+    `Protocol 'inet_tcp': the name foo@host seems to be in use by another Erlang node`
+    (here `Protocol 'amqp'`), not quietly attach to the existing incarnation, not
+    shadow it, and not interleave two acceptors for one name.
+- Guards: `amqp_dist:listen/1` (#fake_socket), `amqp_dist_acceptor` registered-name
+  acceptor, the per-boot exclusive acceptor queue.
+- Mechanics (empirically grounded 2026-09 on OTP 28.5.0.4 + RabbitMQ): with
+  `-no_epmd` there is no epmd registration to collide on; the collision manifests as
+  the second node's acceptor queue-declare hitting AMQP 405 `RESOURCE_LOCKED`
+  (`<<"RESOURCE_LOCKED - cannot obtain exclusive access to locked queue
+  'amqp_dist_acceptor-foo@…' in vhost '/'…">>`), after which `start_amqp/1` logs
+  `error starting amqp` and schedules `{reconnect, …}` every
+  `pause_before_reconnect_ms` — the pre-T8 second node **boots** (`net_kernel` up,
+  `node()` = `'foo@host'`) and only **degrades to a reconnect loop**, NOT the
+  reference-carrier fail-fast boot error.
+- The task: make the second same-name boot behave like inet_tcp — fail at boot with a
+  clear "name seems to be in use" error (e.g. surface the `RESOURCE_LOCKED`
+  queue-declare failure from `listen/1`/`create_acceptor` so `net_kernel` aborts the
+  second boot), and pin it with `t8_dup_name` asserting:
+  - first node boots and stays alive (`node()` answers, acceptor registered);
+  - second node with the same name exits/dies at boot with a log line matching
+    `name .* seems to be in use` (or the `RESOURCE_LOCKED` reason), never
+    `node()`-up + reconnect-loop;
+  - the first node is unaffected (still in `nodes()`, rpc round-trip works);
+  - killing the first node frees the name — a fresh same-name boot succeeds afterward
+    (per-boot creation + exclusive-queue release; the M4/M5 creation work is relevant).
+- Integration: a real broker (same `config/sys.config` as the other CT cases), two
+  peer VMs launched as in `start_peer/7`; the second VM runs a `t8_dup_name_second`
+  harness role that writes its observed boot outcome (died with the in-use error, or
+  alive-in-reconnect-loop = FAIL) to its result file.
 
 ---
 

@@ -46,6 +46,10 @@
         ,chunk_to_flat_list/1
         ,return_action/2
         ,m3_backoff/1
+        ,m3_retry/2
+        ,republish/2
+        ,ack/2
+        ,c4_swap/2
         ]).
 -endif.
 
@@ -138,6 +142,13 @@ publish(Data, #{channel := Channel, queue := Q, exchange := X, remote_queue := R
 %% blocked/closing to {error, closed}); the m3_republish handler stops
 %% fail-loud on it and C4's connection teardown takes over.
 -spec republish(term(), map()) -> ok | {error, term()}.
+%% The m3_republish/m3_clear timers carry the WHOLE returned frame
+%% (the {#'basic.return'{}, #amqp_msg{}} pair -- the shape that arrives
+%% at the node's return handler and that m3_retry/2 stores verbatim),
+%% so unwrap it here; a bare #amqp_msg{} (test callers) is accepted
+%% too.
+republish({#'basic.return'{}, #amqp_msg{} = Msg}, State) ->
+    republish(Msg, State);
 republish(#'amqp_msg'{} = Msg, #{channel := Channel, exchange := X, remote_queue := RK})
   when is_pid(Channel) ->
     try
@@ -659,6 +670,12 @@ ack(_Channel, _Tag) ->
 %% @private
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+
+
+%% ------------------------------------------------------------------
+%% m3 (PLAN.md): delivery guarantees helpers
+%% ------------------------------------------------------------------
 
 
 -spec encode(term()) -> kz_term:ne_binary().
@@ -1320,12 +1337,25 @@ declare_queue(State = #{channel := Channel}) ->
     #'queue.declare_ok'{queue = Q} = amqp_channel:call(Channel, queue_declare_cmd(State)),
     State#{queue => Q}.
 
-%% m3 (PLAN.md): bound in-flight unacked deliveries for the manual-ack
-%% consumer. amqp_client never sends basic.qos and the broker default is
-%% UNLIMITED (default_consumer_prefetch {false, 0}); with no_ack=false an
-%% unbounded backlog of unacked deliveries could accumulate in the node's
-%% mailbox if the broker outpaces the dist data plane. basic.qos is
-%% synchronous; prefetch_count = ?M3_PREFETCH keeps the ack window tiny.
+%% m3 (PLAN.md): the per-node consumer uses MANUAL ack (no_ack=false,
+%% delivery guarantees). A delivery is acknowledged only AFTER it has
+%% been durably placed by the deliver handler (enqueued for the
+%% handshake, handed to the receiver for the data plane -- see the
+%% ack/2 calls in the basic.deliver clauses). The narrow window between
+%% broker delivery and placement is the only silent-loss window left in
+%% the data path; a crash inside it re-queues the frame (on this
+%% carrier's exclusive queue that survives as long as the owning
+%% connection lives -- which is exactly the C4-rebuild window a manual
+%% ack protects). The acceptor's discovery consumer stays no_ack
+%% (idempotent heartbeats; PLAN Phase 11).
+
+%% m3: bound in-flight unacked deliveries for the manual-ack consumer.
+%% amqp_client never sends basic.qos and the broker default is UNLIMITED
+%% (default_consumer_prefetch {false, 0}); with no_ack=false an
+%% unbounded backlog of unacked deliveries could accumulate in the
+%% node's mailbox if the broker outpaces the dist data plane. basic.qos
+%% is synchronous; prefetch_count = ?M3_PREFETCH keeps the ack window
+%% tiny.
 set_prefetch(State = #{channel := Channel}) ->
     #'basic.qos_ok'{} =
         amqp_channel:call(Channel, #'basic.qos'{prefetch_size = 0
@@ -1334,29 +1364,27 @@ set_prefetch(State = #{channel := Channel}) ->
                                                }),
     State.
 
-%% m3 (PLAN.md): consume with MANUAL ack (no_ack = false) so a delivery
-%% is acknowledged only AFTER it has been durably placed by the deliver
-%% handler (enqueued for the handshake, handed to the receiver for the
-%% data plane -- see the ack/2 calls in the basic.deliver clauses). The
-%% narrow window between broker delivery and placement is the only
-%% silent-loss window left in the data path; a crash inside it re-queues
-%% the frame (on this carrier's exclusive queue that survives as long as
-%% the owning connection lives -- which is exactly the C4-rebuild window
-%% a manual ack protects). The acceptor's discovery consumer stays
-%% no_ack (idempotent heartbeats; PLAN Phase 11).
 consume_queue(State = #{channel := Channel, queue := Q}) ->
     #'basic.consume_ok'{consumer_tag = ConsumerTag} =
         amqp_channel:call(Channel, #'basic.consume'{queue = Q, no_ack = false, no_local = true}),
     State#{consumer_tag => ConsumerTag}.
 
-return_handler(#{channel := Channel}) ->
-    amqp_channel:register_return_handler(Channel, self()).
+return_handler(#{channel := Channel}) when is_pid(Channel) ->
+    amqp_channel:register_return_handler(Channel, self());
+return_handler(State) ->
+    State.
 
-stop_node(#{channel := Channel, consumer_tag := ConsumerTag}) ->
+stop_node(#{channel := Channel, consumer_tag := ConsumerTag})
+  when is_pid(Channel) ->
     #'basic.cancel_ok'{consumer_tag = ConsumerTag} =
         amqp_channel:call(Channel, #'basic.cancel'{consumer_tag = ConsumerTag}),
     amqp_channel:unregister_return_handler(Channel),
-    catch(amqp_channel:close(Channel)).
+    catch(amqp_channel:close(Channel));
+stop_node(#{consumer_tag := ConsumerTag}) ->
+    catch(amqp_channel:unregister_return_handler(ConsumerTag)),
+    ok;
+stop_node(_) ->
+    ok.
 
 set_phase(State, handshake = Phase) ->
     Ref = erlang:send_after(?PHASE_CHECK_INTERVAL, self(), {terminate_if_phase, handshake}),

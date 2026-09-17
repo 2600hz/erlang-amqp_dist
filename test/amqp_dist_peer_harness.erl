@@ -22,6 +22,8 @@
 %%   t4_burst         PeerNode Count SmallSize BigSize
 %%   t4_idle          WaitMs                 -> wait for >= 1 node, then idle
 %%   t5_introspect    WaitMs                 -> controller/tick/input spawn opts
+%%   m3_handshake_retry GatedNode GatedQueue WaitMs - m3 (a) raw race
+%%   m3_sink_exhaust  SinkNode SinkQueue WaitMs - m3 (c) unbounded sink
 -module(amqp_dist_peer_harness).
 
 -export([run/0, spawn_echo/0, whoami/0, ready/1, ensure_connected/1]).
@@ -445,6 +447,226 @@ do_role("t3_handshake_buffering", [GateFile, RemoteNode]) ->
      ,flushed => length(Received)
      ,values => Received
      };
+
+%% ------------------------------------------------------------------
+%% m3_friend_recover  WaitMs
+%%
+%% m3 (b) C4-rebuild-gap friend: waits for the observer to connect, then
+%% force-kills its OWN per-node channel for the observer (server 406 --
+%% exactly the t9_recovery trigger), opening the queue-absence window in
+%% which the observer's outbound mandatory publishes are RETURNED. The
+%% observer must span the window with its connected-phase retry budget
+%% (15) while we rebuild in place (c4_recover). We wait for the rebuild
+%% and report.
+%% ------------------------------------------------------------------
+do_role("m3_friend_recover", [WaitMs]) ->
+    {ok, _} = wait_until(fun() ->
+                                 case length(erlang:nodes()) >= 1 of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    %% Find our own amqp_dist_node whose peer is the observer (the first
+    %% node() entry -- in a two-peer pair it can only be the observer).
+    [Observer | _] = erlang:nodes(),
+    NodePids = [P || P <- erlang:processes(),
+                     is_process_alive(P),
+                     P =/= self(),
+                     is_amqp_dist_node(P)],
+    PeerNode = case [P || P <- NodePids,
+                          maps:get(node, safe_probe(P), undefined) =:= Observer] of
+                   [P] -> P;
+                   [] -> erlang:error({m3_no_dist_node_for, Observer, erlang:nodes()});
+                   Many -> hd(Many)
+               end,
+    Before = safe_probe(PeerNode),
+    OldChannel = maps:get(channel, Before),
+    Queue = maps:get(queue, Before),
+    %% Force a 406 by re-declaring the exclusive queue with durable=true
+    %% (exactly the t9_recovery channel-kill; the server closes this
+    %% channel and our channel-'DOWN' handler casts c4_recover).
+    {ok, Conn} = amqp_connection:start(
+                   #amqp_params_network{username = <<"guest">>,
+                                        password = <<"guest">>,
+                                        host = "localhost"}),
+    {ok, Ch} = amqp_connection:open_channel(Conn),
+    catch amqp_channel:call(Ch, #'queue.declare'{queue = Queue, durable = true}),
+    catch amqp_connection:close(Conn),
+    %% Wait for the in-place rebuild: a NEW channel on the node.
+    {ok, Rebuilt} = wait_until(
+                      fun() ->
+                              P0 = safe_probe(PeerNode),
+                              case maps:get(channel, P0, undefined) of
+                                  C when is_pid(C), C =/= OldChannel -> {done, P0};
+                                  _ -> pending
+                              end
+                      end, 20000, 250),
+    timer:sleep(1000),
+    RpcAfter = rpc_retry(fun() -> rpc:call(Observer, erlang, node, [], 5000) end, 8),
+    #{rebuilt => true
+     ,observer => Observer
+     ,channel_changed => maps:get(channel, Rebuilt, undefined) =/= OldChannel
+     ,phase_after => maps:get(phase, Rebuilt, unknown)
+     ,still_in_nodes => lists:member(Observer, erlang:nodes())
+     ,rpc_after => sanitize(RpcAfter)
+     };
+
+%% ------------------------------------------------------------------
+%% m3_observer_stable PeerNode WaitMs
+%%
+%% m3 (b) C4-rebuild-gap observer: connect to the friend, then actively
+%% pump rpc/echo traffic across the window (the friend kills its own
+%% channel, so our outbound mandatory publishes are RETURNED for a
+%% while). The connected-phase retry must span the gap: the dist
+%% connection survives and rpc flows again (pre-m3 a single return sent
+%% {amqp_closed,...} and tore the connection down).
+%% ------------------------------------------------------------------
+do_role("m3_observer_stable", [PeerAtom, WaitMs]) ->
+    Peer = list_to_atom(PeerAtom),
+    {ok, _} = wait_until(fun() ->
+                                 case lists:member(Peer, erlang:nodes()) of
+                                     true -> {done, ok};
+                                     false -> pending
+                                 end
+                         end, list_to_integer(WaitMs), 500),
+    RpcBefore = rpc_retry(fun() -> rpc:call(Peer, erlang, node, [], 5000) end, 8),
+    %% Pump traffic for ~12 s (the friend's rebuild window): keep the
+    %% outbound data path hot so the returns actually exercise m3_retry.
+    PumpEnd = erlang:monotonic_time(millisecond) + 12000,
+    pump_until(fun() -> rpc:call(Peer, erlang, node, [], 3000) end, PumpEnd),
+    RpcAfter = rpc_retry(fun() -> rpc:call(Peer, erlang, node, [], 5000) end, 10),
+    timer:sleep(1000),
+    #{peer_connected => RpcBefore =:= Peer
+     ,rpc_after => RpcAfter =:= Peer
+     ,peer_in_nodes_after => lists:member(Peer, erlang:nodes())
+     };
+
+%% ------------------------------------------------------------------
+%% m3_handshake_retry GatedQueue ResultTag WaitMs -- m3 (a) raw test
+%%
+%% Deterministic handshake-race on the init path, no net_kernel needed:
+%% start an amqp_dist_node in connect mode against a queue that is
+%% ABSENT at first publish (the connect frame is RETURNED), then declare
+%% the queue + attach a raw consumer mid-flight. The node's bounded
+%% init-phase re-publish must deliver the very same {amqp_dist, connect}
+%% frame to the consumer and the node must survive (pre-m3 the return
+%% was silently dropped and the connect frame lost forever). We find the
+%% node by scanning for its probe (node atom = GatedNode), and drive
+%% setup from a spawned process (setup/1 blocks until a confirm that
+%% never comes in this standalone scenario).
+%% ------------------------------------------------------------------
+do_role("m3_handshake_retry", [GatedNode, GatedQueue, _WaitMs]) ->
+    Node = list_to_atom(GatedNode),
+    Queue = list_to_binary(GatedQueue),
+    {ok, Conn} = amqp_connection:start(
+                   #amqp_params_network{username = <<"guest">>,
+                                        password = <<"guest">>,
+                                        host = "localhost"}),
+    %% Start the node (connect action) without blocking: gen_server:start
+    %% returns the pid; setup runs in a spawned process below.
+    {ok, NodePid} = gen_server:start(amqp_dist_node, [Conn, m3, Node, Queue, connect], []),
+    Mon = erlang:monitor(process, NodePid),
+    %% Drive the setup publish ({amqp_dist, connect}) -- this is what
+    %% would happen in do_setup; it blocks for a confirm we never send,
+    %% and the mandatory publish is returned because Queue is absent.
+    Caller = spawn(fun() ->
+                           Res = try amqp_dist_node:setup(NodePid) of
+                                     V -> V
+                                 catch
+                                     _:R -> {setup_crashed, R}
+                                 end,
+                           exit({setup_exited, Res})
+                   end),
+    %% Give the first publish + return time to land, then make the queue
+    %% routable (redeclare + consume) BEFORE the init retry budget (4)
+    %% exhausts (~ <1 s).
+    timer:sleep(250),
+    {ok, PConn} = amqp_connection:start(
+                    #amqp_params_network{username = <<"guest">>,
+                                         password = <<"guest">>,
+                                         host = "localhost"}),
+    {ok, PCh} = amqp_connection:open_channel(PConn, {amqp_direct_consumer, [self()]}),
+    #'queue.declare_ok'{} = amqp_channel:call(PCh, #'queue.declare'{queue = Queue}),
+    #'basic.consume_ok'{} = amqp_channel:call(PCh, #'basic.consume'{queue = Queue}),
+    %% Wait for the re-published connect frame to reach the consumer.
+    Frames = collect_m3_connects(4, 5000),
+    AliveNow = is_process_alive(NodePid),
+    Phase = maps:get(phase, safe_probe(NodePid), unknown),
+    catch gen_server:call(NodePid, stop),
+    erlang:demonitor(Mon, [flush]),
+    catch exit(Caller, kill),
+    catch amqp_connection:close(PConn),
+    catch amqp_connection:close(Conn),
+    _ = wait_until(fun() -> case is_process_alive(NodePid) of
+                               true -> pending;
+                               false -> {done, down}
+                           end
+                   end, 5000, 100),
+    #{connect_frames_received => length(Frames)
+     ,connect_delivered => lists:any(
+                            fun(F) ->
+                                    try amqp_dist_node:decode_frame(F)
+                                    of {ok, {amqp_dist, connect}} -> true;
+                                       _ -> false
+                                    catch _:_ -> false
+                                    end
+                            end, Frames)
+     ,node_alive_after_retry => AliveNow
+     ,phase_after => Phase
+     };
+
+%% ------------------------------------------------------------------
+%% m3_sink_exhaust SinkNode SinkQueue WaitMs -- m3 (c) raw test
+%%
+%% A genuinely unroutable sink: connect-mode node whose target queue
+%% NEVER appears. Every reconnect is returned; the init-phase retry
+%% budget (4) must EXHAUST and the node must stop FAIL-LOUD with
+%% {shutdown,{m3_return_exhausted,init,N}} -- a bounded, visible
+%% failure, never a silent stall (pre-m3 dropped the returns and the
+%% connect hung until the 20 s phase watchdog; the old connected-path
+%% code would have torn the connection on the FIRST return).
+%% ------------------------------------------------------------------
+do_role("m3_sink_exhaust", [SinkNode, SinkQueue, WaitMs]) ->
+    Node = list_to_atom(SinkNode),
+    Queue = list_to_binary(SinkQueue),
+    {ok, Conn} = amqp_connection:start(
+                   #amqp_params_network{username = <<"guest">>,
+                                        password = <<"guest">>,
+                                        host = "localhost"}),
+    {ok, NodePid} = gen_server:start(amqp_dist_node, [Conn, m3, Node, Queue, connect], []),
+    Mon = erlang:monitor(process, NodePid),
+    Caller = spawn(fun() ->
+                           Res = try amqp_dist_node:setup(NodePid) of
+                                     V -> V
+                                 catch
+                                     _:R -> {setup_crashed, R}
+                                 end,
+                           exit({setup_exited, Res})
+                   end),
+    {ok, Reason} = wait_until(fun() ->
+                                      receive
+                                          {'DOWN', Mon, process, NodePid, R} ->
+                                              {done, R};
+                                          _ ->
+                                              receive
+                                                  {'DOWN', Mon, process, NodePid, R2} -> {done, R2}
+                                              after 0 -> pending end
+                                      after 0 ->
+                                              pending
+                                      end
+                              end, list_to_integer(WaitMs), 100),
+    timer:sleep(200),
+    DownReason = Reason,
+    catch exit(Caller, kill),
+    catch amqp_connection:close(Conn),
+    #{failed_clean => case DownReason of
+                          {shutdown, {m3_return_exhausted, init, _}} -> true;
+                          _ -> false
+                      end
+     ,down_reason => DownReason
+     ,sink_ever_up => false
+     };
+
 %% ------------------------------------------------------------------
 %% m5_dist_listen_false WaitMs
 %%
@@ -1050,6 +1272,31 @@ sanitize(Map) when is_map(Map) ->
     maps:from_list([{sanitize(K), sanitize(V)} || {K, V} <- maps:to_list(Map)]);
 sanitize(Other) ->
     Other.
+
+%% m3 (b): keep issuing rpc calls until the absolute deadline (ms) is
+%% in the past; each call is wrapped so a badrpc/timeout during the
+%% friend's rebuild window is not fatal (we expect the window to churn).
+pump_until(Fun, Deadline) ->
+    case erlang:monotonic_time(millisecond) >= Deadline of
+        true -> ok;
+        false ->
+            catch Fun(),
+            timer:sleep(300),
+            pump_until(Fun, Deadline)
+    end.
+
+%% m3 (a): collect the decoded connect-frame payloads delivered to a raw
+%% consumer (the retried {amqp_dist, connect} publishes after the
+%% handshake-race returns).
+collect_m3_connects(0, _Timeout) ->
+    [];
+collect_m3_connects(N, Timeout) ->
+    receive
+        {#'basic.deliver'{}, #amqp_msg{payload = Payload}} ->
+            [Payload | collect_m3_connects(N - 1, Timeout)]
+    after Timeout ->
+            []
+    end.
 
 %% net_kernel:node_info/1 returns {ok, [{state,...},{address,...}|_]}; it
 %% can transiently raise badarg / return {error, bad_node} while the

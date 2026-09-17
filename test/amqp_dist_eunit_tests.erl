@@ -901,6 +901,373 @@ m6_tick_keepalive_preserved_in_connected_phase_test() ->
     ok.
 
 %% ------------------------------------------------------------------
+%% m3 - delivery guarantees (PLAN Phase 11): manual ack + bounded
+%% basic.return retry
+%% ------------------------------------------------------------------
+%%
+%% The node consumes its per-node queue with manual ack (no_ack=false,
+%% PLAN Phase 11); every mandatory publish can be returned by the broker
+%% ({#'basic.return'{}, #amqp_msg{}}) when the remote queue is
+%% transiently absent -- simultaneous startup races the peer's queue
+%% declare, and the peer's C4 in-place rebuild leaves real queue-absence
+%% windows. The m3 logic is pure against the state map: a returned
+%% frame enters m3_retry/2 (backoff'd verbatim re-publish, bounded per
+%% phase, fail-loud past the bound) and every basic.deliver acks only
+%% after durably placing the frame. amqp_dist_node cannot be
+%% instantiated without a broker (init opens a channel), so we drive the
+%% exported callbacks/helpers directly with crafted states and stub
+%% channel processes -- the same technique as the M3 recv stub and m6.
+%% ------------------------------------------------------------------
+
+%% return_action/2: per-phase retry bounds. init/handshake retry up to
+%% ?M3_MAX_HANDSHAKE_RETRIES (4) consecutive returns -- well inside the
+%% 20 s phase watchdog; connected retries up to ?M3_MAX_DATA_RETRIES
+%% (15) -- enough to span the peer's C4 rebuild gap (~10 s worst case);
+%% anything else (or past the bound) teardowns (fail loud).
+m3_return_action_test() ->
+    lists:foreach(
+      fun(Phase) ->
+              ?assertEqual(retry, amqp_dist_node:return_action(Phase, 0)),
+              ?assertEqual(retry, amqp_dist_node:return_action(Phase, 3)),
+              ?assertEqual(teardown, amqp_dist_node:return_action(Phase, 4))
+      end, [init, handshake]),
+    ?assertEqual(retry, amqp_dist_node:return_action(connected, 0)),
+    ?assertEqual(retry, amqp_dist_node:return_action(connected, 14)),
+    ?assertEqual(teardown, amqp_dist_node:return_action(connected, 15)),
+    ?assertEqual(teardown, amqp_dist_node:return_action(connected, 1000)),
+    ?assertEqual(teardown, amqp_dist_node:return_action(unknown, 0)),
+    ?assertEqual(teardown, amqp_dist_node:return_action(init, 42)),
+    ok.
+
+%% m3_backoff/1: exponential (100 ms base) capped at
+%% ?M3_MAX_BACKOFF_MS = 800 so a long absence does not spread retries.
+m3_backoff_test() ->
+    ?assertEqual(100, amqp_dist_node:m3_backoff(0)),
+    ?assertEqual(100, amqp_dist_node:m3_backoff(1)),
+    ?assertEqual(200, amqp_dist_node:m3_backoff(2)),
+    ?assertEqual(400, amqp_dist_node:m3_backoff(3)),
+    ?assertEqual(800, amqp_dist_node:m3_backoff(4)),
+    ?assertEqual(800, amqp_dist_node:m3_backoff(5)),
+    ?assertEqual(800, amqp_dist_node:m3_backoff(100)),
+    ok.
+
+%% m3_retry/2: a returned frame in a retryable phase bumps the episode
+%% counter and schedules a verbatim re-publish; past the bound (or an
+%% unknown phase) it stops FAIL-LOUD ({shutdown,{m3_return_exhausted,
+%% Phase,N}}) -- never `normal` (the linked controller propagates a
+%% non-normal exit to the ERTS dist connection teardown).
+m3_retry_retry_test() ->
+    Msg = {returned, <<"frame">>},
+    State = #{phase => connected, return_episode => 7, return_retries => 0},
+    {noreply, State1} = amqp_dist_node:m3_retry(Msg, State),
+    ?assertEqual(7, maps:get(return_episode, State1)),
+    ?assertEqual(1, maps:get(return_retries, State1)),
+    %% A backoff'd re-publish timer for episode 7 was scheduled.
+    receive
+        {m3_republish, {7, 1}, _TMsg} -> ok
+    after 200 ->
+            erlang:error(no_m3_republish_timer)
+    end,
+    ok.
+
+m3_retry_teardown_test() ->
+    Msg = {returned, <<"frame">>},
+    {stop, {shutdown, {m3_return_exhausted, connected, 15}}, _}
+        = amqp_dist_node:m3_retry(Msg, #{phase => connected,
+                                         return_episode => 3,
+                                         return_retries => 15}),
+    {stop, {shutdown, {m3_return_exhausted, unknown, 0}}, _}
+        = amqp_dist_node:m3_retry(Msg, #{}),
+    ok.
+
+%% republish/2: re-publishes the returned #amqp_msg verbatim on a good
+%% channel; a channel that is flow-controlled/blocked, closing, dead, or
+%% absent collapses to {error, closed} through normalize_send_result/1 +
+%% the catch -- never raises.
+m3_republish_ok_test() ->
+    Stub = m3_stub_channel(fun() -> ok end),
+    State = #{channel => Stub, exchange => <<>>, remote_queue => <<"rq">>},
+    ?assertEqual(ok, amqp_dist_node:republish(#'amqp_msg'{payload = <<"x">>}, State)),
+    ok.
+
+m3_republish_error_test() ->
+    Stub = m3_stub_channel(fun() -> blocked end),   % flow-controlled
+    State = #{channel => Stub, exchange => <<>>, remote_queue => <<"rq">>},
+    ?assertEqual({error, closed},
+                 amqp_dist_node:republish(#'amqp_msg'{}, State)),
+    %% A channel that is not a pid (no channel in state): fail closed.
+    ?assertEqual({error, closed},
+                 amqp_dist_node:republish(#'amqp_msg'{},
+                                          #{channel => nope,
+                                            exchange => <<>>,
+                                            remote_queue => <<"rq">>})),
+    ok.
+
+m3_republish_dead_channel_test() ->
+    Dead = m3_dead_pid(),
+    State = #{channel => Dead, exchange => <<>>, remote_queue => <<"rq">>},
+    ?assertEqual({error, closed}, amqp_dist_node:republish(#'amqp_msg'{}, State)),
+    ok.
+
+%% republish with no channel/exchange/remote_queue at all also fails
+%% closed (e.g. a mid-C4 state where the resource keys are absent).
+m3_republish_no_state_test() ->
+    ?assertEqual({error, closed}, amqp_dist_node:republish(#'amqp_msg'{}, #{})),
+    ok.
+
+%% ack/2: manual-ack is a fire-and-forget basic.ack cast -- a live
+%% channel receives exactly one ack for the delivery tag; dead/non-pid
+%% channels and non-integer tags are tolerated (the C4 rebuild/requeue
+%% path covers the loss) -- never raises.
+m3_ack_channel_test() ->
+    Stub = m3_stub_ack_channel(),
+    ok = amqp_dist_node:ack(Stub, 42),
+    receive
+        {ack_seen, 42} -> ok
+    after 500 ->
+            erlang:error(no_ack_sent)
+    end,
+    ok.
+
+m3_ack_dead_channel_test() ->
+    ok = amqp_dist_node:ack(nope, 42),          % not a pid
+    Dead = m3_dead_pid(),
+    ok = amqp_dist_node:ack(Dead, 42),          % dead pid: swallowed
+    ok.
+
+m3_ack_not_integer_tag_test() ->
+    ok = amqp_dist_node:ack(self(), undefined), % fallback clause
+    ok.
+
+%% The deliver handlers ack AFTER durably placing the frame: for the
+%% handshake the decoded frame lands in the `data` queue; for the
+%% connected data plane the payload is handed to the receiver;
+%% keep_alive is consumed without being forwarded. Each delivers
+%% exactly one basic.ack for its delivery tag (the per-delivery ack
+%% closes the no_ack=false prefetch window).
+m3_deliver_handshake_ack_test() ->
+    Stub = m3_stub_ack_channel(),
+    Frame = [$N | lists:duplicate(4, 0)],       % flat handshake iolist
+    State = #{phase => handshake
+             ,channel => Stub
+             ,remote_queue => <<"rq">>
+             ,data => queue:new()
+             ,recv => 0
+             ,node => 'peer@host'
+             },
+    Payload = amqp_dist_node:encode(Frame),
+    {noreply, State1} =
+        amqp_dist_node:handle_info(
+          {#'basic.deliver'{delivery_tag = 7}
+          ,#amqp_msg{props = #'P_basic'{reply_to = <<"rq">>}
+                    ,payload = Payload
+                    }
+          },
+          State),
+    ?assertMatch({{value, Frame}, _}, queue:out(maps:get(data, State1))),
+    receive
+        {ack_seen, 7} -> ok
+    after 500 ->
+            erlang:error(handshake_deliver_no_ack)
+    end,
+    ok.
+
+m3_deliver_connected_ack_test() ->
+    Stub = m3_stub_ack_channel(),
+    Data = <<"peer-data-frame">>,
+    State = #{phase => connected
+             ,channel => Stub
+             ,remote_queue => <<"rq">>
+             ,receiver => self()
+             ,recv => 0
+             ,node => 'peer@host'
+             },
+    Payload = amqp_dist_node:encode(Data),
+    {noreply, _} =
+        amqp_dist_node:handle_info(
+          {#'basic.deliver'{delivery_tag = 9}
+          ,#amqp_msg{props = #'P_basic'{reply_to = <<"rq">>}
+                    ,payload = Payload
+                    }
+          },
+          State),
+    receive
+        {data, _NodePid, Data} -> ok
+    after 500 ->
+            erlang:error(connected_deliver_no_data)
+    end,
+    receive
+        {ack_seen, 9} -> ok
+    after 500 ->
+            erlang:error(connected_deliver_no_ack)
+    end,
+    ok.
+
+m3_deliver_keepalive_no_forward_test() ->
+    Stub = m3_stub_ack_channel(),
+    State = #{phase => connected
+             ,channel => Stub
+             ,remote_queue => <<"rq">>
+             ,receiver => self()
+             ,recv => 0
+             ,node => 'peer@host'
+             },
+    Payload = amqp_dist_node:encode(keep_alive),
+    {noreply, _} =
+        amqp_dist_node:handle_info(
+          {#'basic.deliver'{delivery_tag = 11}
+          ,#amqp_msg{props = #'P_basic'{reply_to = <<"rq">>}
+                    ,payload = Payload
+                    }
+          },
+          State),
+    receive
+        {data, _, _} -> erlang:error(keep_alive_forwarded)
+    after 200 ->
+            ok
+    end,
+    receive
+        {ack_seen, 11} -> ok
+    after 500 ->
+            erlang:error(keepalive_deliver_no_ack)
+    end,
+    ok.
+
+%% The m3_republish timer handler: a successful verbatim re-publish
+%% schedules the episode-clear window; a failed re-publish (channel/
+%% connection going away) stops fail-loud; a timer whose {Ep, N} no
+%% longer matches the state is stale and dropped.
+m3_republish_handler_ok_test() ->
+    Stub = m3_stub_channel(fun() -> ok end),
+    State = #{phase => connected
+             ,channel => Stub
+             ,exchange => <<>>
+             ,remote_queue => <<"rq">>
+             ,return_episode => 5
+             ,return_retries => 2
+             },
+    Msg = {#'basic.return'{}, #amqp_msg{payload = <<"x">>}},
+    {noreply, _} = amqp_dist_node:handle_info({m3_republish, {5, 2}, Msg}, State),
+    receive
+        {m3_clear, 5, 2} -> ok
+    after 3000 ->
+            erlang:error(no_m3_clear_timer)
+    end,
+    ok.
+
+m3_republish_handler_fail_test() ->
+    Stub = m3_stub_channel(fun() -> blocked end),
+    State = #{phase => connected
+             ,channel => Stub
+             ,exchange => <<>>
+             ,remote_queue => <<"rq">>
+             ,return_episode => 1
+             ,return_retries => 1
+             },
+    Msg = {#'basic.return'{}, #amqp_msg{}},
+    {stop, {shutdown, {m3_republish_failed, {error, closed}}}, _} =
+        amqp_dist_node:handle_info({m3_republish, {1, 1}, Msg}, State),
+    ok.
+
+m3_republish_handler_stale_test() ->
+    State = #{phase => connected, return_episode => 5, return_retries => 2},
+    {noreply, State} = amqp_dist_node:handle_info({m3_republish, {5, 9}, {x}}, State),
+    ok.
+
+%% The m3_clear handler: no return arrived within the window after a
+%% successful re-publish -- the queue-absence episode is over; reset the
+%% counters and bump the episode (so stale timers from the old episode
+%% are dropped). A stale clear is a no-op.
+m3_clear_handler_test() ->
+    State = #{phase => connected, return_episode => 5, return_retries => 2},
+    {noreply, State1} = amqp_dist_node:handle_info({m3_clear, 5, 2}, State),
+    ?assertEqual(6, maps:get(return_episode, State1)),
+    ?assertEqual(0, maps:get(return_retries, State1)),
+    {noreply, State1} = amqp_dist_node:handle_info({m3_clear, 0, 0}, State1),
+    ok.
+
+%% Post-C4-swap episode reset: a freshly rebuilt node (c4_reopen ->
+%% start_amqp) carries NO return_episode/return_retries; c4_swap must
+%% not inherit the old episode counters (the old episode's timers were
+%% on the old channel and are stale). m3_retry/2 and the m3 timer
+%% handlers default the keys to 0, so a returned frame right after the
+%% swap starts a FRESH episode -- retry, not teardown, not a crash.
+m3_c4_swap_episode_reset_test() ->
+    NewState = #{phase => connected
+                ,channel => new_ch
+                ,exchange => <<>>
+                ,remote_queue => <<"rq">>
+                },
+    OldState = #{phase => connected
+                ,receiver => receiver_pid
+                ,controller => ctrl_pid
+                ,controller_ref => cr
+                ,receiver_ref => rr
+                ,data => queue:new()
+                ,return_episode => 9
+                ,return_retries => 3
+                },
+    Swapped = amqp_dist_node:c4_swap(NewState, OldState),
+    ?assertEqual(receiver_pid, maps:get(receiver, Swapped)),
+    ?assertEqual(ctrl_pid, maps:get(controller, Swapped)),
+    ?assertEqual(connected, maps:get(phase, Swapped)),
+    ?assertEqual(undefined, maps:get(return_episode, Swapped, undefined)),
+    ?assertEqual(undefined, maps:get(return_retries, Swapped, undefined)),
+    {noreply, After} =
+        amqp_dist_node:m3_retry({#'basic.return'{}, #amqp_msg{}}, Swapped),
+    ?assertEqual(1, maps:get(return_retries, After)),
+    receive
+        {m3_republish, {_, 1}, _} -> ok
+    after 200 ->
+            ok
+    end,
+    ok.
+
+%% m3 stub channel: answers amqp_channel:call(Ch, #'basic.publish'{} = M,
+%% Content) -- the shape republish/2 uses -- with ReplyFun()'s result.
+%% amqp_channel:call/3 (amqp_channel.erl:142-156) sends
+%% gen_server:call(Ch, {call, M, Content, Caller}, Timeout).
+m3_stub_channel(ReplyFun) ->
+    spawn(fun() -> m3_stub_channel_loop(ReplyFun) end).
+
+m3_stub_channel_loop(ReplyFun) ->
+    receive
+        {'$gen_call', {From, Ref}, {call, #'basic.publish'{}, _Content, _Caller}} ->
+            From ! {Ref, ReplyFun()},
+            m3_stub_channel_loop(ReplyFun);
+        _Other ->
+            m3_stub_channel_loop(ReplyFun)
+    end.
+
+%% m3 stub ack channel: captures amqp_channel:cast/2 (2-arity, the
+%% shape ack/2 uses -- amqp_channel.erl:161-162 sends
+%% gen_server:cast(Ch, {cast, #'basic.ack'{}, none, Caller, noflow})) as
+%% {ack_seen, DeliveryTag} to the test process.
+m3_stub_ack_channel() ->
+    Parent = self(),
+    spawn(fun() -> m3_stub_ack_loop(Parent) end).
+
+m3_stub_ack_loop(Parent) ->
+    receive
+        {'$gen_cast', {cast, #'basic.ack'{delivery_tag = Tag, multiple = false},
+                       none, _Caller, noflow}} ->
+            Parent ! {ack_seen, Tag},
+            m3_stub_ack_loop(Parent);
+        _Other ->
+            m3_stub_ack_loop(Parent)
+    end.
+
+%% A pid that is guaranteed dead (spawned, monitored, observed down).
+m3_dead_pid() ->
+    Pid = spawn(fun() -> ok end),
+    Mon = erlang:monitor(process, Pid),
+    receive
+        {'DOWN', Mon, process, Pid, _} -> Pid
+    after 5000 ->
+            erlang:error(m3_dead_pid_stub_not_down)
+    end.
+
+%% ------------------------------------------------------------------
 %% Helpers
 %% ------------------------------------------------------------------
 

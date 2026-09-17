@@ -26,6 +26,10 @@
 %%                                  acceptor / intern atoms
 %%   t9_recovery                 C4: per-node channel loss -> channel/queue
 %%                                  rebuilt in place, data path survives
+%%   t10_dist_listen_false      M5: `-dist_listen false` boot requires address/0
+%%   t11_m3_returns             m3: bounded basic.return retry survives
+%%                                  handshake race + C4 rebuild gap; a
+%%                                  forever-unroutable sink fails loud
 -module(amqp_dist_SUITE).
 -compile(export_all).
 -compile(nowarn_export_all).
@@ -75,6 +79,7 @@ all() ->
     ,t8_security
     ,t9_recovery
     ,t10_dist_listen_false
+    ,t11_m3_returns
     ].
 
 suite() ->
@@ -884,6 +889,108 @@ t10_dist_listen_false(Config) ->
     after
         kill_peers([P])
     end.
+
+%% ------------------------------------------------------------------
+%% m3 - t11_m3_returns: bounded basic.return retry (delivery guarantees)
+%%
+%% Every publish in this carrier is mandatory=true, so an unroutable
+%% frame is returned to the publisher's return handler as
+%% {#'basic.return'{}, #amqp_msg{}} (with the byte-exact original
+%% content). Pre-m3 the handler differed by phase in the worst way: a
+%% single spurious `connected`-phase return sent {amqp_closed, Receiver}
+%% and tore down a working connection (the peer's C4 rebuild gap is a
+%% legitimate queue-absence window), while an `init`-phase return was
+%% silently DROPPED -- losing the first connect frame. The m3 fix
+%% replaces both with bounded backoff'd verbatim re-publish and a
+%% fail-loud stop past the bound.
+%%
+%% The three scenarios this case drives against a real broker (all
+%% deterministic, driven by raw amqp_dist_node instances so no
+%% net_kernel race is required):
+%%   (a) handshake race  - a connect-mode node publishes its
+%%       {amqp_dist, connect} frame against a queue that is ABSENT at
+%%       first publish (returned), then becomes routable mid-flight.
+%%       The init-phase bounded retry must deliver the very same frame
+%%       again and the node must survive (pre-m3 the return was dropped
+%%       and the connect frame was lost forever).
+%%   (b) C4 rebuild gap  - after a stable data path, the friend's
+%%       channel is force-killed (server 406, exactly the t9_recovery
+%%       trigger); the observer's outbound publishes land in the
+%%       friend's queue-absence window and are returned. The connected
+%%       retry budget must span the gap (~10 s worst case): the
+%%       observer's dist connection is NOT torn down, the friend
+%%       recovers, rpc still flows.
+%%   (c) unroutable sink - a connect-mode node whose target queue NEVER
+%%       appears: the init retry budget (4) must EXHAUST and the node
+%%       must stop FAIL-LOUD with {shutdown,{m3_return_exhausted,init,
+%%       N}} -- a bounded, visible failure, never a silent stall.
+%% ------------------------------------------------------------------
+t11_m3_returns(Config) ->
+    Dir = ?config(case_dir, Config),
+    N = integer_to_list(erlang:unique_integer([positive])),
+    %% (a) raw handshake race: the connect frame is returned once, the
+    %% queue appears mid-flight, the bounded retry re-publishes it.
+    {GName, GRes} = peer_name(Config, "m3a"),
+    GatedNode = "m3_gated_node_" ++ N,
+    GatedQueue = "m3_gated_queue_" ++ N,
+    {PGa, LogGa, _} = start_peer(Config, GName, "m3_handshake_retry",
+                                 [GatedNode, GatedQueue,
+                                  integer_to_list(?SETTIME)],
+                                 cfg(Config, default), GRes),
+    try
+        MapA = assert_ok_result(wait_result(GRes, ?RESULT_TIMEOUT), [LogGa]),
+        ct:log("t11_m3_returns (a): ~p", [MapA]),
+        true = maps:get(connect_delivered, MapA),
+        true = maps:get(node_alive_after_retry, MapA),
+        init = maps:get(phase_after, MapA)
+    after
+        kill_peers([PGa])
+    end,
+    %% (b) C4 rebuild gap: friend is a stable peer; once the observer
+    %% connects, the friend forces 406 on its OWN per-node channel for
+    %% the observer (queue-absence window); the observer pumps traffic
+    %% across the gap. The observer's connected-phase returns must be
+    %% retried, not treated as fatal; rpc must flow again after.
+    {FNameB, FResB} = peer_name(Config, "m3b_f"),
+    {ONameB, OResB} = peer_name(Config, "m3b_o"),
+    {PFb, _, _} = start_peer(Config, FNameB, "m3_friend_recover",
+                             [integer_to_list(?SETTIME)],
+                             cfg(Config, default), FResB),
+    try
+        timer:sleep(2000),
+        {POb, LogOb, _} = start_peer(Config, ONameB, "m3_observer_stable",
+                                     [FNameB, integer_to_list(?SETTIME)],
+                                     cfg(Config, default), OResB),
+        try
+            MapB = assert_ok_result(wait_result(OResB, ?RESULT_TIMEOUT), [LogOb]),
+            ct:log("t11_m3_returns (b): ~p", [MapB]),
+            true = maps:get(peer_connected, MapB),
+            true = maps:get(rpc_after, MapB)
+        after
+            kill_peers([POb])
+        end
+    after
+        kill_peers([PFb])
+    end,
+    %% (c) unroutable sink: a connect-mode node whose target queue never
+    %% appears; the init retry budget must exhaust and the node must
+    %% stop FAIL-LOUD.
+    {SName, SRes} = peer_name(Config, "m3c"),
+    SinkNode0 = "m3_sink_node_" ++ N,
+    SinkQueue0 = "m3_sink_queue_" ++ N,
+    {PSc, LogSc, _} = start_peer(Config, SName, "m3_sink_exhaust",
+                                 [SinkNode0, SinkQueue0,
+                                  integer_to_list(?SETTIME)],
+                                 cfg(Config, default), SRes),
+    try
+        MapC = assert_ok_result(wait_result(SRes, ?RESULT_TIMEOUT), [LogSc]),
+        ct:log("t11_m3_returns (c): ~p", [MapC]),
+        true = maps:get(failed_clean, MapC),
+        false = maps:get(sink_ever_up, MapC)
+    after
+        kill_peers([PSc])
+    end,
+    ok.
 
 %% build the Spec map (erl + -pa + extra args before the harness flags).
 %% start_peer/7 takes the same shape as the cross-version spec (line 891):
