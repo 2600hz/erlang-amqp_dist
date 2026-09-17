@@ -44,6 +44,8 @@
         ,send_pending/2
         ,is_flat_bytes/1
         ,chunk_to_flat_list/1
+        ,return_action/2
+        ,m3_backoff/1
         ]).
 -endif.
 
@@ -66,6 +68,39 @@
 -define(POS_RECV, 2).
 -define(POS_SENT, 3).
 
+%% m3 (PLAN.md): bounded basic.return retry (delivery guarantees).
+%%
+%% Every publish in this carrier is mandatory=true (see publish/2), so
+%% an unroutable frame is returned to this node's return handler as
+%% {#'basic.return'{}, #amqp_msg{}} with the byte-exact content. The
+%% OTP/amqp_client-expert grounding (PLAN Phase 11): RabbitMQ NEVER
+%% re-routes a returned message -- re-publishing is the only recovery;
+%% a returned frame was never routed, so a successful re-publish cannot
+%% double-deliver; and the per-node queue can be TRANSIENTLY absent in
+%% two legitimate windows -- (a) simultaneous start (the peer's
+%% amqp_dist_node declares its queue after we have already sent our
+%% first connect/handshake frame), and (b) the peer's C4 in-place
+%% channel/queue rebuild (the queue is absent from broker teardown until
+%% c4_reopen redeclares it, ~10 s worst case). The retry bound is
+%% therefore per-phase: a few fast retries for the handshake (well
+%% inside the 20 s phase watchdog), more with a capped backoff for the
+%% connected data path (spanning the C4 window); past the bound the
+%% node stops FAIL-LOUD ({shutdown,{m3_return_exhausted,...}}) -- the
+%% controller is linked, so the ERTS dist connection is torn down (the
+%% TCP "dead socket" equivalent) instead of hanging or silently dying.
+-define(M3_MAX_HANDSHAKE_RETRIES, 4).
+-define(M3_MAX_DATA_RETRIES, 15).
+-define(M3_MAX_BACKOFF_MS, 800).
+%% m3: end-of-episode quiet window. After a successful verbatim
+%% re-publish, if no further return arrives within this window the
+%% queue-absence episode is over and the retry counters reset.
+-define(M3_CLEAR_MS, 2000).
+%% m3: basic.qos prefetch bound for the per-node consumer (manual-ack).
+%% amqp_client never sends basic.qos and the broker default is
+%% UNLIMITED in-flight unacked deliveries; prefetch N keeps the
+%% delivery-tag backlog (and the ack-after-enqueue window) bounded.
+-define(M3_PREFETCH, 10).
+
 %%--------------------------------------------------------------------------
 %% API
 %%--------------------------------------------------------------------------
@@ -83,6 +118,38 @@ publish(Data, #{channel := Channel, queue := Q, exchange := X, remote_queue := R
     Publish = #'basic.publish'{exchange = X, routing_key = RK, mandatory = true},
     Encoded = encode(Data),
     {normalize_send_result(amqp_channel:call(Channel, Publish, #amqp_msg{props = Props, payload = Encoded})), byte_size(Encoded)}.
+
+%% m3 (PLAN.md): re-publish a RETURNED #amqp_msg verbatim.
+%%
+%% basic.return is the broker's per-publish verdict on a mandatory,
+%% unroutable publish; the returned #amqp_msg is byte-identical to what
+%% was published (OTP/amqp_client-expert, PLAN Phase 11: the broker
+%% copies the whole content back with no truncation in v4.0.x, and the
+%% client reassembly from frames is always byte-exact). So the only
+%% correct recovery is to re-publish the EXACT same #amqp_msg -- same
+%% exchange/routing_key/mandatory, same props (including the peer's
+%% reply_to), same payload (the encoded dist frame). Re-encoding here
+%% would change the wire bytes and desync the peer's decode.
+%%
+%% `ok` means the frame was written to the wire again; routability is
+%% confirmed ASYNCHRONOUSLY -- if it still cannot be routed, another
+%% basic.return arrives and extends the retry episode. {error, _} means
+%% the channel/connection is going away (normalize_send_result/1 maps
+%% blocked/closing to {error, closed}); the m3_republish handler stops
+%% fail-loud on it and C4's connection teardown takes over.
+-spec republish(term(), map()) -> ok | {error, term()}.
+republish(#'amqp_msg'{} = Msg, #{channel := Channel, exchange := X, remote_queue := RK})
+  when is_pid(Channel) ->
+    try
+        Res = amqp_channel:call(Channel,
+                                #'basic.publish'{exchange = X, routing_key = RK, mandatory = true},
+                                Msg),
+        normalize_send_result(Res)
+    catch
+        _:_ -> {error, closed}
+    end;
+republish(_Msg, _State) ->
+    {error, closed}.
 
 %% M1 (PLAN.md): normalize an amqp_channel:call/3 result to the exact
 %% f_send return vocabulary dist_util:to_port/3 accepts
@@ -136,6 +203,8 @@ init([Connection, Label, Node, Queue, Action]) ->
                 ,exchange => <<>>
                 ,data => queue:new()
                 ,action => Action
+                ,return_episode => 0
+                ,return_retries => 0
                 }).
 
 %% Closes the channel this gen_server instance started
@@ -322,15 +391,59 @@ handle_cast(_Msg, State) ->
 handle_info({#'basic.consume'{}, _Pid}, State) ->
     {noreply, State};
 
-handle_info({#'basic.return'{}, _}, #{receiver := Receiver} = State) ->
-    Receiver ! {amqp_closed, self()},
+%% m3 (PLAN.md): bounded retry of an unroutable mandatory publish.
+%%
+%% Every publish in this carrier is mandatory=true (see publish/2), so a
+%% frame whose target queue is absent comes back to this node's return
+%% handler as {#'basic.return'{}, #amqp_msg{}} -- with the byte-exact
+%% original content (OTP/amqp_client-expert, PLAN Phase 11: the broker
+%% returns the full content and NEVER re-routes it; re-publishing is the
+%% only recovery, and because the returned frame was never routed a
+%% successful re-publish cannot double-deliver).
+%%
+%% Pre-m3 handling was the bug: a return in `connected` phase sent
+%% {amqp_closed, Receiver} -- a SINGLE spurious return (e.g. the remote
+%% queue's brief C4 rebuild gap) tore down a working connection -- and a
+%% return in `init`/`handshake` was silently dropped, losing the
+%% handshake frame and stalling until the 20 s phase watchdog. Now every
+%% return enters m3_retry/2: backoff'd verbatim re-publishes survive
+%% transient queue absence; past the bounded retries we stop FAIL-LOUD
+%% (never `normal`: the controller is linked, so a non-normal exit
+%% propagates to the ERTS dist connection teardown -- the TCP dead-
+%% socket equivalent, not a phantom).
+handle_info({#'basic.return'{}, #amqp_msg{} = Msg}, State) ->
+    m3_retry(Msg, State);
+handle_info({#'basic.return'{}, _Other}, State) ->
     {noreply, State};
 
-handle_info({#'basic.return'{}, _}, State) ->
+%% m3: a scheduled verbatim re-publish fires. If the episode/counter
+%% still match (no newer return re-scheduled in the meantime), re-publish
+%% the returned #amqp_msg as-is: `ok` means the frame is on its way again
+%% -- routability is confirmed asynchronously (a further return extends
+%% the episode; the m3_clear timer ends it once no return follows within
+%% the window). {error, _} means the channel/connection is going away
+%% (C4's connection teardown takes over): fail loud. A timer whose
+%% {Ep, N} no longer matches the state is stale (a newer return bumped
+%% the counter, or the episode moved on) -- drop it.
+handle_info({m3_republish, {Ep, N}, Msg}, #{return_episode := Ep, return_retries := N} = State) ->
+    case republish(Msg, State) of
+        ok ->
+            erlang:send_after(?M3_CLEAR_MS, self(), {m3_clear, Ep, N}),
+            {noreply, State};
+        {error, _} = Error ->
+            {stop, {shutdown, {m3_republish_failed, Error}}, State}
+    end;
+handle_info({m3_republish, _Stale, _Msg}, State) ->
     {noreply, State};
 
-%% @private
-handle_info(#'basic.consume_ok'{}, State) ->
+%% m3: no return arrived within the clear window after a successful
+%% re-publish -> the queue-absence episode is over; reset the counters
+%% (and bump the episode so stale m3_republish/m3_clear timers from this
+%% episode are dropped). A clear whose {Ep, N} no longer matches (returns
+%% kept the episode alive) is stale -- drop it.
+handle_info({m3_clear, Ep, N}, #{return_episode := Ep, return_retries := N} = State) ->
+    {noreply, State#{return_episode => Ep + 1, return_retries => 0}};
+handle_info({m3_clear, _OldEp, _OldN}, State) ->
     {noreply, State};
 
 %% C4 (PLAN.md): server-initiated consumer cancellation.
@@ -368,7 +481,7 @@ handle_info(#'basic.cancel'{}, State) ->
 handle_info(#'basic.cancel_ok'{}, State) ->
     {stop, normal, State};
 
-handle_info({#'basic.deliver'{}
+handle_info({#'basic.deliver'{delivery_tag = Tag}
             ,#amqp_msg{props = #'P_basic'{reply_to = Queue}
                       ,payload = Payload
                       }
@@ -379,12 +492,13 @@ handle_info({#'basic.deliver'{}
     gen_server:reply(Pid, {ok, self()}),
     case decode_frame(Payload) of
         {ok, {amqp_dist, confirmed}} ->
+            ack(maps:get(channel, State), Tag),
             {noreply, set_phase(State#{remote_queue => Queue}, handshake)};
         _Bad ->
             decode_fail(connect_confirmation, State)
     end;
 
-handle_info({#'basic.deliver'{}
+handle_info({#'basic.deliver'{delivery_tag = Tag}
             ,#amqp_msg{props = #'P_basic'{reply_to = Queue}
                       ,payload = Payload
                       }
@@ -396,12 +510,13 @@ handle_info({#'basic.deliver'{}
     bump_stat(?POS_RECV, byte_size(Payload)),
     case decode_frame(Payload) of
         {ok, Data} when is_binary(Data); is_list(Data) ->
+            ack(maps:get(channel, State), Tag),
             {noreply, State#{data => queue:in(Data, QData)}};
         _Bad ->
             decode_fail(handshake_frame, State)
     end;
 
-handle_info({#'basic.deliver'{}
+handle_info({#'basic.deliver'{delivery_tag = Tag}
             ,#amqp_msg{props = #'P_basic'{reply_to = Queue}
                       ,payload = Payload
                       }
@@ -412,9 +527,13 @@ handle_info({#'basic.deliver'{}
                       }) ->
     bump_stat(?POS_RECV, byte_size(Payload)),
     case decode_frame(Payload) of
-        {ok, keep_alive} -> ok;
+        {ok, keep_alive} ->
+            ack(maps:get(channel, State), Tag),
+            {noreply, State};
         {ok, Data} when is_binary(Data) ->
-            Receiver ! {data, self(), Data};
+            Receiver ! {data, self(), Data},
+            ack(maps:get(channel, State), Tag),
+            {noreply, State};
         {ok, Data} when is_list(Data) ->
             %% Connected-phase firehose: the remote may publish several
             %% handshake phases' worth of frames to our queue in a burst
@@ -424,7 +543,9 @@ handle_info({#'basic.deliver'{}
             %% received chunk is exactly one whole handshake message; we
             %% accept the chunk as frames (it is a list of ints/bins),
             %% deliver it, and let the peer's next frame re-sync.
-            Receiver ! {data, self(), Data};
+            Receiver ! {data, self(), Data},
+            ack(maps:get(channel, State), Tag),
+            {noreply, State};
         {ok, Bad} ->
             ?LOG_WARNING("connected node ~s got non-data term ~P (payload ~p bytes)",
                          [maps:get(node, State, unknown), Bad, 6, byte_size(Payload)]),
@@ -517,6 +638,24 @@ handle_info(Msg, State) ->
     {noreply, State}.
 
 
+%% m3: manual-ack-after-enqueue. With no_ack=false the delivery stays
+%% unacked until we have durably placed it (enqueued for the handshake,
+%% handed to the receiver for the data plane) -- a crash between broker
+%% delivery and placement re-queues the frame instead of silently
+%% dropping it. basic.ack is asynchronous; amqp_channel:cast/2 is the
+%% conventional call (a closing channel silently drops the cast -- the
+%% C4 rebuild/requeue path covers that). Never raises: dead channel ->
+%% catch. NOTE this carrier's per-node queues are EXCLUSIVE, so a
+%% CONNECTION crash still deletes the queue and any unacked frames with
+%% it; the ack protects the channel-level window within a live
+%% connection (the narrow m3 window).
+ack(Channel, Tag) when is_pid(Channel), is_integer(Tag) ->
+    catch amqp_channel:cast(Channel, #'basic.ack'{delivery_tag = Tag, multiple = false}),
+    ok;
+ack(_Channel, _Tag) ->
+    ok.
+
+
 %% @private
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
@@ -588,6 +727,59 @@ decode_fail(What, #{action := Action, node := Node} = State) ->
     ?LOG_WARNING("dropping malformed pre-auth ~p frame for node ~s "
                  "(action ~s); tearing connection down [phase=~p]", [What, Node, Action, maps:get(phase, State, unknown)]),
     {stop, normal, State}.
+
+%% m3: decide what a basic.return for phase Phase (with Retries returns
+%% already spent in the current queue-absence episode) should do.
+%%
+%%   init/handshake  the peer's queue normally appears as soon as the
+%%                   peer's amqp_dist_node declares it (simultaneous
+%%                   startup, or a connect racing the peer's boot);
+%%                   retry a few times (well inside the 20 s phase
+%%                   watchdog), then fail loud.
+%%   connected       a return here is the remote node's C4 in-place
+%%                   rebuild gap (its queue is absent from broker
+%%                   teardown until c4_reopen redeclares it -- worst
+%%                   case ~10 s); retry enough to span that window,
+%%                   then fail loud (the peer's data path is as gone as
+%%                   a dead TCP socket and net_tick_timeout would kill
+%%                   the reference carrier anyway).
+%%   anything else   fail closed.
+-spec return_action(atom(), non_neg_integer()) -> retry | teardown.
+return_action(init, N) when N < ?M3_MAX_HANDSHAKE_RETRIES -> retry;
+return_action(handshake, N) when N < ?M3_MAX_HANDSHAKE_RETRIES -> retry;
+return_action(connected, N) when N < ?M3_MAX_DATA_RETRIES -> retry;
+return_action(_Phase, _N) -> teardown.
+
+%% m3: exponential backoff (ms) for the N-th retry (N = returns already
+%% spent in this episode; the first retry waits 100 ms), capped so a
+%% long absence does not spread retries out indefinitely.
+-spec m3_backoff(non_neg_integer()) -> pos_integer().
+m3_backoff(N) when N =< 1 -> 100;
+m3_backoff(N) ->
+    erlang:min(100 * (1 bsl (N - 1)), ?M3_MAX_BACKOFF_MS).
+
+%% m3: a returned frame. State carries the queue-absence EPISODE:
+%%   return_episode  integer, bumped when an episode ends (m3_clear)
+%%   return_retries  consecutive returns in the current episode
+%% Each return schedules a verbatim re-publish (m3_republish) after a
+%% backoff and bumps return_retries; past the phase bound we stop
+%% FAIL-LOUD (never `normal`: the linked controller propagates a
+%% non-normal exit to the ERTS dist connection teardown -- no phantom
+%% "connected but silent" state). Keys default to 0 so a post-C4-swap
+%% state (fresh start_amqp map that never carried the episode) is
+%% handled the same as a fresh init.
+m3_retry(Msg, State) ->
+    Phase = maps:get(phase, State, unknown),
+    Ep = maps:get(return_episode, State, 0),
+    N = maps:get(return_retries, State, 0),
+    case return_action(Phase, N) of
+        retry ->
+            N1 = N + 1,
+            erlang:send_after(m3_backoff(N), self(), {m3_republish, {Ep, N1}, Msg}),
+            {noreply, State#{return_episode => Ep, return_retries => N1}};
+        teardown ->
+            {stop, {shutdown, {m3_return_exhausted, Phase, N}}, State}
+    end.
 
 %% C2: guarded node-name interning.
 %%
@@ -831,6 +1023,7 @@ send_pending(_Receiver, {empty, _Queue}) -> ok.
 start_amqp(State) ->
     Routines = [fun open_channel/1
                ,fun return_handler/1
+               ,fun set_prefetch/1
                ,fun declare_queue/1
                ,fun consume_queue/1
                ],
@@ -1127,9 +1320,33 @@ declare_queue(State = #{channel := Channel}) ->
     #'queue.declare_ok'{queue = Q} = amqp_channel:call(Channel, queue_declare_cmd(State)),
     State#{queue => Q}.
 
+%% m3 (PLAN.md): bound in-flight unacked deliveries for the manual-ack
+%% consumer. amqp_client never sends basic.qos and the broker default is
+%% UNLIMITED (default_consumer_prefetch {false, 0}); with no_ack=false an
+%% unbounded backlog of unacked deliveries could accumulate in the node's
+%% mailbox if the broker outpaces the dist data plane. basic.qos is
+%% synchronous; prefetch_count = ?M3_PREFETCH keeps the ack window tiny.
+set_prefetch(State = #{channel := Channel}) ->
+    #'basic.qos_ok'{} =
+        amqp_channel:call(Channel, #'basic.qos'{prefetch_size = 0
+                                               ,prefetch_count = ?M3_PREFETCH
+                                               ,global = false
+                                               }),
+    State.
+
+%% m3 (PLAN.md): consume with MANUAL ack (no_ack = false) so a delivery
+%% is acknowledged only AFTER it has been durably placed by the deliver
+%% handler (enqueued for the handshake, handed to the receiver for the
+%% data plane -- see the ack/2 calls in the basic.deliver clauses). The
+%% narrow window between broker delivery and placement is the only
+%% silent-loss window left in the data path; a crash inside it re-queues
+%% the frame (on this carrier's exclusive queue that survives as long as
+%% the owning connection lives -- which is exactly the C4-rebuild window
+%% a manual ack protects). The acceptor's discovery consumer stays
+%% no_ack (idempotent heartbeats; PLAN Phase 11).
 consume_queue(State = #{channel := Channel, queue := Q}) ->
     #'basic.consume_ok'{consumer_tag = ConsumerTag} =
-        amqp_channel:call(Channel, #'basic.consume'{queue = Q, no_ack = true, no_local = true}),
+        amqp_channel:call(Channel, #'basic.consume'{queue = Q, no_ack = false, no_local = true}),
     State#{consumer_tag => ConsumerTag}.
 
 return_handler(#{channel := Channel}) ->

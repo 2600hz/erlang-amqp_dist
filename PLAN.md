@@ -75,10 +75,14 @@ serializes the async input-handler registration so `con_loop` can never start be
 the receiver exists; the "tick flips to connected with no receiver" race is dead;
 EUnit 82/82, CT 16/16). See the m6 section and "Phase 10 status (m6)" below.
 
-Remaining open: the minor items **m3, m4, m5, m1** (delivery guarantees,
-encoding overhead, teardown, and the net_setuptime-consistent handshake timeouts;
-m1 does **not** block the carrier), which are robustness/performance nits rather
-than correctness breaks.
+Remaining open: the minor items **m1 (timeouts), m3 (delivery guarantees), m4
+(encoding overhead), m5 (teardown)** — robustness/performance nits rather than
+correctness breaks; m1 does **not** block the carrier. **m4 (per-message encoding
+overhead) is the smallest and most isolated next fix** and is proposed below (Phase 11).
+Work on m3 (delivery guarantees: manual-ack + `basic.return` bounded retry) is
+**in progress** but not yet landed (branch `m3-delivery-guarantees`); see the "m3 — 
+in-progress implementation" note at the end of the m3 section for the exact current
+state and what remains.
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -141,7 +145,7 @@ Legend:
 | M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity — **fixed (Phase 8): `address/0` added, fresh per-boot `Creation`** |
 | m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime |
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
-| m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall |
+| m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall — **in progress (uncommitted working tree; manual-ack + bounded return retry; see m3 section)** |
 | m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) |
 | m5 | m | teardown | `close/1` no-op; acceptor not linked to net_kernel |
 | m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver — **fixed (Phase 10): pre-connected ticks ignored (init/handshake guard); handshake_complete serializes input-handler registration** |
@@ -1202,6 +1206,92 @@ Caveats: decide intent per phase (retry with backoff vs teardown vs ignore); con
 that return handling currently depends on registered return handler being the node
 gen_server itself. Validation: two nodes starting simultaneously; broker restart during
 handshake.
+
+### m3 — in-progress implementation status (as of 2026-09-17)
+
+> Working tree contains an **uncommitted, in-progress** m3 implementation
+> (branch: none; the `amqp_dist_node.erl` working tree is ahead of HEAD by ~235
+> lines). Current state and what remains:
+
+**Implemented (working tree, compiles, EUnit 82/82 green on OTP 28):**
+
+1. **Manual ack** — `consume_queue/1` now uses `no_ack = false`; `set_prefetch/1`
+   (`basic.qos` `prefetch_count = 10`, `?M3_PREFETCH`) added before `basic.consume`
+   (amqp_client never sends qos and broker default is UNLIMITED in-flight
+   unacked). Every `basic.deliver` clause (init/handshake/connected) now acks the
+   delivery (`ack/2`, `amqp_channel:cast` after-enqueue / after-deliver), so the
+   only remaining silent-loss window is a crash between broker delivery and
+   durable placement.
+2. **Bounded `basic.return` retry** — the node's return handler now routes a
+   returned `#'basic.return'{}, #amqp_msg{}` into `m3_retry/2` (backoff'd verbatim
+   re-publish via `#amqp_msg` re-publish; per-phase bounds:
+   `M3_MAX_HANDSHAKE_RETRIES 4` for init/handshake, `M3_MAX_DATA_RETRIES 15` for
+   connected; `M3_MAX_BACKOFF_MS 800`; episode tracking via `return_episode`/
+   `return_retries` + `m3_clear`/`m3_republish` timers). Past the bound the node
+   stops FAIL-LOUD (`{shutdown,{m3_return_exhausted,...}}`), replacing both old
+   bugs (handshake stall on dropped return; connected-phase spurious teardown on a
+   single return).
+
+**Test/verification status:**
+
+- ✅ Compiles clean (OTP 28.5.0.4).
+- ✅ EUnit 82/82 green on OTP 28.5.0.4 (existing suite).
+- ⚠ EUnit **not yet extended** for m3: no tests for `return_action/2`,
+  `m3_backoff/1`, `m3_retry/2`, `republish/2`, `ack/2`, episode/clear semantics,
+  manual-ack-before-accounting, or the C4-swap episode-key reset yet.
+- ⚠ CT **not yet extended**: no real-broker `basic.return` test (simultaneous
+  startup handshake not stalling; C4 rebuild gap not tearing the connection; the
+  old "single return kills connected link" regression pinned).
+- ⚠ Not yet run on OTP 26.2.5 / 27.3.4.15.
+- ⚠ `amqp_dist_acceptor` return handler still ignores returns (fine — discovery
+  heartbeats are idempotent; no change planned).
+
+**Remaining steps to land m3:**
+
+1. TEST-export the new pure helpers (`return_action/2`, `m3_backoff/1` — the
+   working tree already does; `republish/2`, `ack/2`, `m3_retry/2` as needed) and
+   add EUnit: `return_action` phase/bound matrix, `m3_backoff` bounds incl. cap,
+   `m3_retry` episode bump + fail-loud stop, `republish` ok/error, `ack/2`
+   tolerance of a dead channel, one-delivery-ack order (deliver → place → ack),
+   post-C4-swap episode reset.
+2. CT `t11_m3_returns`: real broker — (a) simultaneous-start handshake does not
+   stall on a transient return; (b) kill the peer's channel (server 406, reusing
+   `t9_recovery`) and assert the observer's connected data plane is NOT torn down
+   by a spurious return and recovers once the peer's C4 redeclare lands; (c) a
+   genuinely unroutable sink (forever-absent queue) exhausts retries and fails
+   loud.
+3. Run EUnit + CT on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4, commit.
+4. Update this PLAN section (m3 status + OTP-expert grounding, mirroring the Phase
+   1–10 format), the summary table row for m3, and the "Progress" header.
+
+**OTP-expert grounding for the implementation (from the Phase 11 otp-expert run):**
+- `basic.return` handler receives `{#'basic.return'{} , #amqp_msg{}}` (2-tuple);
+  the channel stays fully usable after a return (amqp_channel.erl:780-785); the
+  payload is byte-identical to what was published (client reassembly + broker
+  v4.0.x `basic_return` copies the full content; re-verify on other broker
+  versions).
+- `basic.publish` is asynchronous — a publish `call/2` returns `ok` before any
+  return can arrive.
+- Broker returns **unconditionally** for a mandatory publish with no route, and
+  **never re-routes** a returned message when the queue reappears
+  (rabbit_channel.erl:2106-2114, rabbit_exchange.erl:358-366) — re-publishing is
+  the only recovery, and a returned frame was never routed so a successful
+  re-publish cannot double-deliver.
+- Manual ack: delivery tag is in `#'basic.deliver'.delivery_tag` (64-bit);
+  `amqp_channel:cast(Ch, #'basic.ack'{delivery_tag = D, multiple = false})` acks
+  exactly that delivery; amqp_client never sends `basic.qos` (broker default
+  unlimited) so the carrier must bound in-flight unacked itself; `consumer_timeout`
+  (default 30 min, v4.0.x) force-closes a channel that never acks — the ack
+  calls here are per-delivery so that is not a risk.
+- dist_util handshake is **strict**: every recv_* pattern-matches the exact next
+  frame and `?shutdown2`s on anything else; there is no unrecv/carry-over. So the
+  handshake retry is safe only because a **returned** frame was never consumed —
+  the peer is still waiting on it; and the retry must race the per-step setup
+  timer (O(net_setuptime) on a stalled peer) — the 4-retry / ≤2 s handshake budget
+  fits.
+- Same-process return handler + direct consumer: no re-entrancy; both are plain
+  `!` to the node from independent processes, causally ordered via the channel
+  loop (a return cannot overtake a prior deliver).
 
 ## m4 — Per-message encoding overhead
 
