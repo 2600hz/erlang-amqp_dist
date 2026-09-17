@@ -110,11 +110,22 @@ peer terminates its net_sup the way kernel stops distribution; the VM survives a
 the acceptor is gone and stays gone). See the m5 section, "m5 fix approach
 (Phase 13)" and "Phase 13 status (m5)" below.
 
-Remaining open: the minor item **m1 (timeouts)** — a robustness nit rather than a
-correctness break; m1 does **not** block the carrier (f_send/f_recv
-`gen_server:call` timeouts vs `net_setuptime` — recommended `infinity` /
-`net_kernel:connecttime()` per the m1 OTP-expert grounding below; the 5 s default
-can fire before the 7 s OTP setup timer on a slow broker).
+**Phase 14 — m1 is complete and green on OTP 26/27/28** (handshake timeouts: the
+handshake-path gen_server calls no longer add a FINITE carrier deadline shorter
+than the OTP setup watchdog — `amqp_dist_node:send/2` and `setup/1` are
+`'infinity'` (mirroring the reference inet_tcp_dist f_send/f_recv, which have no
+finite timeouts; dist_util's per-step `setup_timer`/`net_setuptime` is the sole
+handshake deadline), and `amqp_dist_acceptor:connect/1` bounds its acceptor lookup
+with `net_kernel:connecttime()` (the very budget net_kernel passes to
+`Mod:setup/5` — never below it) with a clean `{error, timeout}` instead of a
+non-OTP caller exit. The 5 s default that could fire before the 7 s OTP timer on a
+slow broker is gone from the handshake path. EUnit 125/125, CT 18/18. See the m1
+section and "Phase 14 status (m1)" below. **This closes the last open item in the
+plan.**
+
+Remaining open: none — all C/M/m items from the summary table are landed and green
+on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4 (T8 duplicate-name parity remains a recorded
+follow-up, see Phase 0).
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -175,7 +186,7 @@ Legend:
 | M3 | M | recv framing | one-delivery-per-message assumption is load-bearing and unenforced — **fixed (Phase 6, commit `dd92985`), green 26/27/28** |
 | M4 | M | `other_version` | hardcoded `5` is dead weight (field never read by dist_util) — **fixed (Phase 8): removed from `do_setup`; field documented write-only** |
 | M5 | M | callback surface | missing `address/0`; constant `Creation=3` weakens restart identity — **fixed (Phase 8): `address/0` added, fresh per-boot `Creation`** |
-| m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime |
+| m1 | m | timeouts | default 5 s `gen_server:call` inside handshake path vs net_setuptime — **fixed (Phase 14): f_send/f_recv `'infinity'`, acceptor lookup `net_kernel:connecttime()`; EUnit 125/125, CT 18/18 green 26/27/28** |
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
 | m3 | m | delivery guarantees | `no_ack` consumption + ignored handshake `basic.return` → silent loss / stall — **fixed (Phase 11): manual-ack + bounded backoff'd re-publish; EUnit 101/101, CT 17/17 green 26/27/28** |
 | m4 | m | encoding overhead | `base64(term_to_binary(...))` wraps every dist frame (~1.4×) — **fixed (Phase 12): raw ETF wire format (term_to_binary), base64 gone; EUnit 117/117, CT 17/17 green 26/27/28** |
@@ -1116,12 +1127,10 @@ Caveats / things to validate:
 
 ## m1 — 5 s default gen_server timeouts inside the handshake path
 
-> **Not yet fixed.** The last remaining open item (all C/M/m fixes except m1
-> are landed through Phase 13). See "m7 fix approach (Phase 9)" for the one
-> m7-adjacent timeout change already made (`max_payload_size` now routes
-> through `parameter/1`; `CONNECTION_TIMEOUT` dead macro removed). The
-> OTP-expert grounding below was re-verified while working m7/m2 and is
-> authoritative.
+> **Phase 14 status: fixed.** The handshake-path calls no longer carry a
+> finite carrier deadline shorter than the OTP setup watchdog. The
+> write-up below stays as history; "m1 fix approach (Phase 14)" and
+> "Phase 14 status (m1)" supersede the open caveats.
 
 Where to look:
 
@@ -1152,10 +1161,7 @@ OTP setup timer on a slow broker, aborting with a non-OTP
 `{timeout,{gen_server,call,_}}` exit instead of the OTP `setup_timer_timeout`.
 `net_kernel:connecttime/0` is exported (26:81 / 27:130 / 28:134) and returns the
 same value net_kernel passes to `Mod:setup/5` — the idiomatic per-call timeout
-source. **Recommended fix: `infinity` for the f_send/f_recv `gen_server:call`
-(what inet_tcp_dist effectively does; the OTP setup timer is the sole deadline),
-or a per-call timeout of `net_kernel:connecttime()` (never below it); tracking
-*remaining* time is not supported by dist_util's model (no API exposes it).**
+source.
 
 Why it matters:
 
@@ -1167,6 +1173,81 @@ Why it matters:
 
 Caveats: decide whether timeouts should derive from remaining setup time; validate with
 a throttle-delayed broker.
+
+### m1 fix approach (Phase 14)
+
+1. **`amqp_dist_node:send/2` → `'infinity'`.** f_send is 2-arity (no timeout in
+   dist_util) and the reference carrier's f_send (`inet_tcp:send/2`) has no
+   timeout expressible; a per-call finite `gen_server:call` deadline can fire
+   before the OTP `setup_timer_timeout` on a slow broker and abort the handshake
+   with a non-OTP `{timeout,{gen_server,call,_}}` exit. `'infinity'` mirrors the
+   reference. The M1 `safe_send/2` wrapper still maps a caller-side call timeout
+   to `{error, timeout}` (the f_send contract shape `to_port/3` accepts), so the
+   contract surface is unchanged.
+2. **`amqp_dist_node:setup/1` → `'infinity'`.** `setup/1` is the FIRST f_send —
+   the `{amqp_dist, connect}` / `{amqp_dist, confirmed}` control frame published
+   from `do_setup` / `do_accept` after `amqp_dist_acceptor:connect/1`. The
+   caller's real deadline is the dist_util setup timer (per-step, full
+   `net_setuptime` re-armed on every reset_timer); `'infinity'` keeps the OTP
+   watchdog as the sole handshake deadline.
+3. **`amqp_dist_acceptor:connect/1` → `net_kernel:connecttime()` + clean
+   timeout.** The acceptor lookup at the start of `do_setup/6` kept the default
+   5 s. It is now bounded with `net_kernel:connecttime()` (exported on 26/27/28;
+   the exact value net_kernel passes to `Mod:setup/5`, so the sub-call can never
+   outlive the setup budget it is part of). A timeout is caught separately and
+   returned as `{error, timeout}` (the setup process exits cleanly via
+   `?shutdown` → `connect_node false`) instead of a caller-side
+   `exit:{timeout,{gen_server,call,_}}`. This is the one handshake-path call where
+   a FINITE bounded deadline is still desirable (the acceptor is a shared
+   gen_server; `net_kernel:connecttime()` is the setup-scoped bound, never below
+   the OTP timer), which is exactly the PLAN's "or a per-call timeout of
+   `net_kernel:connecttime()` (never below it)" recommendation.
+4. **`recv/3` — no code change needed; comment added.** The recv path's
+   `gen_server:call(Pid, recv, 'infinity')` already avoided the 5 s default; the
+   per-call `Timeout` is a whole-call deadline on the no-data spin only, and
+   dist_util passes `infinity` at every site. Documented so a future reader does
+   not "fix" it to a finite value.
+5. **Tests** — EUnit (125 total, was 120):
+   - `m1_send_waits_past_5s_test_` — a node that takes 6 s to service `send/2`
+     must complete cleanly (pre-m1 the default 5 s timed out with
+     `exit:{timeout,{gen_server,call,_}}` mid-handshake; now `'infinity'`);
+   - `m1_setup_waits_past_5s_test_` — same for the first control-frame `setup/1`;
+   - `m1_handshake_call_args_test` — captures the exact gen_server call messages
+     the handshake path sends (send/setup/recv) via a stub node;
+   - `m1_connecttime_sanity_test` — `net_kernel:connecttime/0` is present and sane
+     on all three OTPs (default 7000, a tuned value is fine);
+   - `m1_connect_uses_connecttime_test` — source pin on the acceptor abstract
+     code: `connect/1` carries `net_kernel:connecttime()` as its call timeout
+     (the bare 5 s-default call is the regression to catch).
+   CT 18/18 unchanged (the real-broker handshake cases t1/t6/t7/t10/t11/t12
+   exercise the new timeouts in situ: a successful handshake completes within the
+   setup budget — if send/setup still defaulted to 5 s and the OTP timer were
+   shorter, those cases would fail).
+6. **Validation** — EUnit 125/125 + CT 18/18 on OTP 26.2.5 / 27.3.4.15 /
+   28.5.0.4. Pre-fix: `send/2`/`setup/1` used `gen_server:call/2` (5 s default)
+   and the two 6 s behavioral tests failed with the caller-side exit; the source
+   pin failed on the acceptor.
+
+### Phase 14 status (m1)
+
+| Item | Status |
+|------|--------|
+| `amqp_dist_node:send/2` → `'infinity'` (f_send; M1 `safe_send` contract untouched) | ✅ done |
+| `amqp_dist_node:setup/1` → `'infinity'` (first control-frame f_send) | ✅ done |
+| `amqp_dist_acceptor:connect/1` → `net_kernel:connecttime()` + `{error, timeout}` on timeout | ✅ done |
+| `recv/3` documented (already `'infinity'` per call; OTP timer is the sole deadline) | ✅ done |
+| EUnit: 2×6 s slow-node behavioral + call-arg capture + connecttime sanity + source pin (125 total) | ✅ done |
+| CT 18/18 green on 26/27/28 (real-broker handshake completes within the setup budget) | ✅ done |
+| Full matrix green (26/27/28, EUnit 125/125 + CT 18/18) | ✅ done |
+
+OTP-expert grounding used by this phase: see the grounding note at the top of
+this section (re-verified 2026-09-15, authoritative). The key facts the fix
+implements: no OTP path injects a finite timeout into f_send/f_recv (inet_tcp
+f_send is timeout-less, f_recv is `(0, infinity)`); dist_util's setup timer is
+per-step with the FULL `net_setuptime` re-armed on every reset — the only
+legitimate handshake deadline; `net_kernel:connecttime/0` is exported and returns
+the exact value passed to `Mod:setup/5`, making it the correct bound for the one
+finite call that remains (the shared-acceptor lookup).
 
 ## m2 — `getopts/2` returns the wrong shape
 

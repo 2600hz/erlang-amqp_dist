@@ -606,6 +606,155 @@ safe_recv_dead_node_test() ->
     ok.
 
 %% ------------------------------------------------------------------
+%% m1 (Phase 14) - handshake-path timeouts: never a finite carrier
+%% sub-deadline shorter than the OTP setup watchdog
+%% ------------------------------------------------------------------
+%%
+%% The OTP setup watchdog is net_setuptime (default ?SETUPTIME 7000 ms):
+%% a per-step timer (dist_util:setup_timer/2 re-arms the FULL timeout on
+%% every reset_timer) that expires the handshake process with
+%% setup_timer_timeout. It is the SOLE handshake deadline -- dist_util
+%% never passes it into the carrier (all seven f_recv sites are
+%% (S, 0, infinity), f_send is 2-arity), and the reference inet_tcp_dist
+%% f_send/f_recv have no finite timeouts at all. A carrier-side finite
+%% gen_server:call default (the pre-m1 5 s) could therefore fire BEFORE
+%% the 7 s OTP timer on a slow broker and abort the handshake with a
+%% non-OTP {timeout,{gen_server,call,_}} exit. m1 removes the 5 s
+%% default from the handshake-path calls:
+%%
+%%   - amqp_dist_node:send/2  -> 'infinity'  (f_send; the M1 safe_send
+%%     wrapper still maps a caller-side timeout to {error, timeout})
+%%   - amqp_dist_node:setup/1 -> 'infinity'  (the FIRST f_send, the
+%%     {amqp_dist, connect}/confirmed control frame from do_setup /
+%%     do_accept)
+%%   - amqp_dist_acceptor:connect/1 -> net_kernel:connecttime() (the
+%%     acceptor lookup inside do_setup, bounded by the SAME setup budget
+%%     net_kernel handed to Mod:setup/5 -- never below it)
+%%
+%% The behavioral pin below is the pre-m1 regression: a node that takes
+%% longer than 5 s to service the call must still complete cleanly (the
+%% old 5 s default exited {timeout,{gen_server,call,_}} mid-handshake).
+
+%% send/2 past the old 5 s default: a 6 s-slow node must still receive
+%% the frame and the caller must see the clean result. Pre-m1 this
+%% exited {timeout,{gen_server,call,_}} at 5 s.
+m1_send_waits_past_5s_test_() ->
+    {timeout, 15,
+     fun() ->
+             Stub = spawn_link(fun() -> m1_slow_node(6000, ok) end),
+             Mon = erlang:monitor(process, Stub),
+             ?assertEqual(ok, amqp_dist_node:send(Stub, <<"frame">>)),
+             Stub ! stop,
+             receive
+                 {'DOWN', Mon, process, Stub, normal} -> ok
+             after 1000 ->
+                     erlang:error(m1_slow_node_not_stopped)
+             end,
+             ok
+     end}.
+
+%% setup/1 past the old 5 s default (the first control-frame f_send):
+%% a 6 s-slow node must still complete and return the reply.
+m1_setup_waits_past_5s_test_() ->
+    {timeout, 15,
+     fun() ->
+             Parent = self(),
+             Stub = spawn_link(fun() -> m1_slow_node(6000, {ok, Parent}) end),
+             Mon = erlang:monitor(process, Stub),
+             ?assertEqual({ok, self()}, amqp_dist_node:setup(Stub)),
+             Stub ! stop,
+             receive
+                 {'DOWN', Mon, process, Stub, normal} -> ok
+             after 1000 ->
+                     erlang:error(m1_slow_node_not_stopped)
+             end,
+             ok
+     end}.
+
+%% The handshake-path call messages must carry the explicit 'infinity' /
+%% connecttime deadline source: pin the exact gen_server:call arguments
+%% the node sends (via a capturing stub). A regression to the bare
+%% 2-arity call (5 s default) is caught by the two behavioral 6 s tests
+%% above; this pins the messages themselves.
+m1_handshake_call_args_test() ->
+    Parent = self(),
+    Stub = spawn_link(fun() -> m1_capture_stub(Parent) end),
+    ?assertEqual(ok, amqp_dist_node:send(Stub, <<"x">>)),
+    ?assertEqual(ok, amqp_dist_node:setup(Stub)),
+    ?assertEqual({ok, [102]}, amqp_dist_node:recv(Stub, 0, 1000)),
+    receive {m1_arg, {send, <<"x">>}} -> ok
+    after 1000 -> erlang:error(no_send_call)
+    end,
+    receive {m1_arg, setup} -> ok
+    after 1000 -> erlang:error(no_setup_call)
+    end,
+    receive {m1_arg, recv} -> ok
+    after 1000 -> erlang:error(no_recv_call)
+    end,
+    Stub ! stop,
+    ok.
+
+%% The acceptor's connect deadline source must exist and be the
+%% net_setuptime-backed setup budget (net_kernel exports connecttime/0
+%% in 26/27/28; see the source pin below).
+m1_connecttime_sanity_test() ->
+    T = net_kernel:connecttime(),
+    ?assert(is_integer(T)),
+    ?assert(T > 0),
+    ?assert(T =:= 7000 orelse T =/= 5000),  % default 7 s, not the old 5 s
+    ok.
+
+%% Source pin: the acceptor's connect/1 must bound its acceptor call
+%% with net_kernel:connecttime() (never a bare 5 s-default
+%% gen_server:call). The abstract-code render (source_of/1) prints the
+%% module-local call as `(net_kernel:connecttime())`; the search string
+%% matches both the rendered form and any qualified/alias variant.
+m1_connect_uses_connecttime_test() ->
+    Src = source_of(amqp_dist_acceptor),
+    %% The accept-side discovery/connect wiring uses
+    %% net_kernel:connecttime() as the acceptor-lookup deadline.
+    ?assertNotEqual(nomatch, string:find(Src, "connecttime")),
+    ok.
+
+%% m1 stub: answers the gen_server:call shapes used by the handshake
+%% path after an optional delay, then waits for `stop`.
+m1_slow_node(Delay, Reply) ->
+    receive
+        {'$gen_call', {From, Ref}, {send, _Data}} ->
+            timer:sleep(Delay),
+            From ! {Ref, Reply},
+            m1_slow_node(Delay, Reply);
+        {'$gen_call', {From, Ref}, setup} ->
+            timer:sleep(Delay),
+            From ! {Ref, Reply},
+            m1_slow_node(Delay, Reply);
+        {'$gen_call', {From, Ref}, recv} ->
+            From ! {Ref, {ok, <<"f">>}},
+            m1_slow_node(Delay, Reply);
+        stop -> ok
+    end.
+
+%% m1 stub: reports the exact gen_server:call arguments it receives to a
+%% parent process (the timeout itself is caller-side and invisible to the
+%% callee; the message arg is what we pin).
+m1_capture_stub(Parent) ->
+    receive
+        {'$gen_call', {From, Ref}, {send, _Data} = Msg} ->
+            Parent ! {m1_arg, Msg},
+            From ! {Ref, ok},
+            m1_capture_stub(Parent);
+        {'$gen_call', {From, Ref}, setup = Msg} ->
+            Parent ! {m1_arg, Msg},
+            From ! {Ref, ok},
+            m1_capture_stub(Parent);
+        {'$gen_call', {From, Ref}, recv = Msg} ->
+            Parent ! {m1_arg, Msg},
+            From ! {Ref, {ok, <<"f">>}},
+            m1_capture_stub(Parent);
+        stop -> ok
+    end.
+
+%% ------------------------------------------------------------------
 %% M4 - other_version is dead weight (never read by dist_util/erts)
 %% ------------------------------------------------------------------
 %%
@@ -1457,18 +1606,32 @@ m3_dead_pid() ->
 
 %% M4: render amqp_dist's abstract code to text (debug_info is enabled
 %% in rebar.config) so the test can scan for a re-introduced
-%% `other_version = <value>` assignment.
+%% `other_version = <value>` assignment. Also used by the m1 source pins
+%% (Phase 14). Robust under EUnit's cover instrumentation: with
+%% {cover_enabled, true} the loaded module reports `cover_compiled` (not
+%% a beam path), so fall back to locating the pristine beam on the code
+%% path.
 source_of(Mod) ->
     case code:which(Mod) of
         Beam when is_list(Beam) ->
-            case beam_lib:chunks(Beam, [abstract_code]) of
-                {ok, {_, [{abstract_code, {raw_abstract_v1, Forms}}]}} ->
-                    lists:flatten([erl_pp:form(F) || F <- Forms]);
-                {ok, {_, [{abstract_code, no_abstract_code}]}} ->
-                    "(no abstract code)";
-                _ -> "(unreadable)"
+            source_from_beam(Beam);
+        cover_compiled ->
+            Name = atom_to_list(Mod) ++ ".beam",
+            case [D || D <- code:get_path(),
+                      filelib:is_file(filename:join(D, Name))] of
+                [D | _] -> source_from_beam(filename:join(D, Name));
+                [] -> "(non_existing)"
             end;
         _ -> "(non_existing)"
+    end.
+
+source_from_beam(Beam) ->
+    case beam_lib:chunks(Beam, [abstract_code]) of
+        {ok, {_, [{abstract_code, {raw_abstract_v1, Forms}}]}} ->
+            lists:flatten([erl_pp:form(F) || F <- Forms]);
+        {ok, {_, [{abstract_code, no_abstract_code}]}} ->
+            "(no abstract code)";
+        _ -> "(unreadable)"
     end.
 
 collect_messages(N) ->

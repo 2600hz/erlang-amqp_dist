@@ -463,12 +463,27 @@ is_up(Node) ->
 connect(Node) ->
     %% C1: a dead acceptor must fail cleanly (setup exits via ?shutdown ->
     %% connect_node false), not crash the do_setup process with noproc.
-    try gen_server:call(?MODULE, {connection, Node}) of
+    %% m1 (PLAN.md): the acceptor call is bounded with net_kernel:connecttime()
+    %% (the per-connection setup budget, exported by net_kernel since OTP 19;
+    %% net_kernel.erl 26:81 / 27:130 / 28:134) instead of the gen_server
+    %% 5 s default -- the default fires before the 7 s OTP setup timer on a
+    %% slow broker with a non-OTP caller exit. connect/1 is only reached
+    %% from do_setup/6 (a setup process), where connecttime() returns the
+    %% exact value net_kernel passed to Mod:setup/5 (verified across
+    %% 26.2.5/27.3.4.15/28.5.0.4: connecttime/0 reads kernel net_setuptime,
+    %% clamped at 120 s, default ?SETUPTIME 7000; #state.connecttime is
+    %% stored at init/1 and the full value is passed to Mod:setup/5).
+    try gen_server:call(?MODULE, {connection, Node}, net_kernel:connecttime()) of
         {ok, {ConnectionPid, Label, Queue}} ->
             amqp_dist_node:start(ConnectionPid, Label, Node, Queue, 'connect');
         Error ->
             Error
     catch
+        %% C1: a dead acceptor or a timeout both fail cleanly; a timeout
+        %% while the acceptor is alive is a genuine {error, timeout} (the
+        %% setup process then exits via ?shutdown -> connect_node false)
+        %% instead of a caller-side exit.
+        exit:{timeout, {gen_server, call, _}} -> {error, timeout};
         _:_ -> {error, not_available}
     end.
 

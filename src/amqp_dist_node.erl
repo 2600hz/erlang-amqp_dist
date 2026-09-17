@@ -906,6 +906,11 @@ is_host_char(C) ->
 %%
 %% `Length` is deliberately unused (kept for the gen_tcp f_recv shape);
 %% Timeout is honoured as a whole-call deadline on the no-data spin.
+%% m1 (PLAN.md): the per-call gen_server:call below is `infinity` -- the
+%% carrier never adds a finite handshake sub-deadline (dist_util passes
+%% (S, 0, infinity) at every f_recv site; a slow peer that stalls the
+%% handshake is bounded by the OTP setup timer, net_setuptime, not by
+%% this call).
 -spec recv(pid(), 0 | pos_integer(), timeout()) -> {ok, list()} | {error, empty | timeout | closed}.
 recv(Pid, Length, Timeout) ->
     recv_loop(Pid, Length, {erlang:system_time(millisecond), Timeout}).
@@ -966,9 +971,24 @@ decr_timeout({Start, Timeout}) ->
 %%   async (default) -> cast, the sender never blocks on the publish;
 %%   sync            -> call, the sender waits for the publish result (back
 %%                      pressure). Change at runtime with amqp_dist:set_send_mode/1.
+%%
+%% m1 (PLAN.md): on the f_send path the gen_server:call must not add a
+%% FINITE deadline shorter than the OTP setup watchdog (net_setuptime,
+%% default ?SETUPTIME 7000 ms). OTP-expert grounding (26.2.5/27.3.4.15/
+%% 28.5.0.4 net_kernel.erl + dist_util.erl): the OTP setup watchdog is a
+%% per-step timer (`dist_util:setup_timer/2` recurses with the FULL
+%% timeout on every reset_timer) that expires with
+%% `setup_timer_timeout`; it is never passed to f_send/f_recv (all seven
+%% f_recv sites are (S, 0, infinity), f_send is 2-arity) and the
+%% reference inet_tcp_dist f_send is inet_tcp:send/2 (no timeout
+%% expressible). So a slow broker must never be aborted mid-handshake by
+%% a carrier-added {timeout,{gen_server,call,_}} exit -- hence
+%% `infinity` on the synchronous branch. safe_send/2 (M1) still maps a
+%% caller-side gen_server call timeout to {error, timeout}, so this
+%% remains the f_send contract shape dist_util:to_port/3 accepts.
 send(Pid, Data) ->
     case persistent_term:get(?AMQP_DIST_SEND_MODE, ?AMQP_DIST_SEND_MODE_DEFAULT) of
-        sync -> gen_server:call(Pid, {send, Data});
+        sync -> gen_server:call(Pid, {send, Data}, 'infinity');
         async -> gen_server:cast(Pid, {send, Data});
         _Other -> gen_server:cast(Pid, {send, Data})
     end.
@@ -1039,8 +1059,20 @@ bump_stat(Pos, Incr) ->
         _:_ -> 'ok'
     end.
 
+%% m1 (PLAN.md): setup/1 is the FIRST f_send (the {amqp_dist, connect} /
+%% {amqp_dist, confirmed} control frame published from do_setup /
+%% do_accept). Its gen_server:call must not add a finite deadline shorter
+%% than the OTP setup watchdog (net_setuptime, default 7 s; see the m1
+%% comment on send/2): on a slow broker the old 5 s default fired before
+%% the OTP timer and aborted with a non-OTP {timeout,{gen_server,call,_}}
+%% exit. The do_setup / do_accept caller keeps the real deadline -- the
+%% dist_util setup timer, which expires the handshake process with
+%% setup_timer_timeout (dist_util.erl start_timer/setup_timer, full
+%% timeout re-armed on every reset_timer). `infinity` mirrors the
+%% reference carrier (inet_tcp_dist f_send / f_recv have no finite
+%% timeouts).
 setup(Pid) ->
-    gen_server:call(Pid, setup).
+    gen_server:call(Pid, setup, 'infinity').
 
 controller(Pid, Controller) ->
     gen_server:call(Pid, {controller, Controller}).
