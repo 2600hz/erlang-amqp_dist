@@ -2453,28 +2453,32 @@ the cross-version case was confirmed to have actually run, not skipped.**
       by two `peer cmd:` lines naming *different* `erlangs/<vsn>/bin/erl` binaries.
 - [x] "Green on 26/27/28" claim restored for Phase 16 — now measured, not inherited.
 
-### 16.5.a — The vendored `./rebar3` is broken on ALL THREE majors (NEW, defect)
+### 16.5.a — The vendored `./rebar3` was broken on ALL THREE majors (FIXED, `929dfe2`)
 
-`Makefile` sets `REBAR = ./rebar3`, but the committed escript fails to boot on 26,
-27 **and** 28:
+**Resolved while 16.5 was running:** commit `929dfe2` ("update rebar3") replaced the
+vendored escript with rebar3 3.27.0 (785001 → 854230 bytes, byte-identical to the
+`~/.local/bin/rebar3` used for the runs above). Verified after the fact: `./rebar3
+version` now reports 3.27.0 on 26/27/28, and `make as otp27 eunit` runs green
+(126/126). `make` is no longer a trap. Original finding retained below for the
+record, since it explains the recurring `Makefile` edit in 16.6.
+
+`Makefile` sets `REBAR = ./rebar3`, and the previously committed escript failed to
+boot on 26, 27 **and** 28:
 
 ```
 beam/beam_load.c: Error loading module rebar3:
   please re-compile this module with an Erlang/OTP 28 compiler   # on 28!
 ```
 
-It is not an OTP-26-only problem, so it is *not* an instance of the OTP-19285
-long-atom issue Phase 0 documented — `./rebar3` cannot run anywhere. **No green run
-ever recorded in this PLAN can have come from `make`.** They must all have come from
-a rebar3 on `$PATH`. `~/.local/bin/rebar3` is 3.27.0 and self-bootstraps correctly on
-all three (it matches the version named in `rebar.config`'s profile comment); that is
-what produced the table above.
+It was not an OTP-26-only problem, so it was *not* an instance of the OTP-19285
+long-atom issue Phase 0 documented — that `./rebar3` could not run anywhere. **No
+green run recorded in this PLAN before `929dfe2` can have come from `make`**; they
+must all have come from a rebar3 on `$PATH`.
 
 This retro-explains 16.6's "`Makefile` edit hardcoding `/home/james/.local/bin/rebar3`
-appeared and then reverted": it was someone making the build work. The hardcode is
-still wrong to commit (it is machine-specific), but the underlying defect is real and
-the `Makefile` is currently a trap for anyone running `make`. Fix by repairing or
-removing the vendored escript, not by hardcoding a path.
+appeared and then reverted": it was someone making the build work. Committing the
+correct escript (`929dfe2`) is the right fix; the machine-specific path is still
+wrong to commit and is no longer needed.
 
 ### 16.5.b — `t1_cross_version` hardcodes the pair `[otp26, otp28]` (coverage note)
 
@@ -2521,11 +2525,11 @@ not "this platform can't test it".
 - [ ] A working-tree `Makefile` edit hardcoding `REBAR = /home/james/.local/bin/rebar3`
       (replacing `./rebar3`) appeared and then reverted during this session. If it
       recurs, it must not be committed — it breaks the build for everyone else.
-      **Root cause found in 16.5.a: the vendored `./rebar3` does not boot on 26, 27
-      OR 28**, so `make` is broken for everyone right now and the hardcode was a
-      workaround. Promote to a real fix (repair/remove the escript, or bootstrap it);
-      the machine-specific path still must not be committed. `Makefile` is currently
-      unmodified in the working tree.
+      **Root cause found in 16.5.a and now FIXED by `929dfe2`: the vendored
+      `./rebar3` did not boot on 26, 27 OR 28**, so `make` was broken for everyone
+      and the hardcode was a workaround. `929dfe2` commits a working rebar3 3.27.0;
+      `make as otp27 eunit` verified green afterwards. The machine-specific path
+      must still never be committed, but there is no longer any reason to add it.
 - [ ] Consider whether `c4_reopen/5` closing the broker connection is safe when that
       connection is **shared**. For `accept`-action nodes the connection comes from
       the acceptor; if it is ever shared across nodes or with the acceptor's own
