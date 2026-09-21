@@ -114,7 +114,7 @@ start(Connection, Label, Node, Queue, Action) ->
         {ok, Pid} -> setup(Pid);
         Error -> Error
     end.
-            
+
 
 publish(_Data, #{heartbeat := false}) -> {0, 0};
 publish(Data, #{channel := Channel, queue := Q, exchange := X, remote_queue := RK}) ->
@@ -276,7 +276,7 @@ handle_call(probe, _From, State) ->
                                _ -> false
                            end
              }
-     ,State};
+    ,State};
 
 handle_call(stop, _From, State) ->
     {stop, normal, ok, State};
@@ -334,7 +334,7 @@ handle_call(setup, _From, #{action := accept} = State) ->
     publish({amqp_dist, confirmed}, State),
     {reply, {ok, self()}, set_phase(State, handshake)};
 
-handle_call({controller, Controller}, _From, State) ->    
+handle_call({controller, Controller}, _From, State) ->
     link(Controller),
     {reply, ok, State#{controller => Controller, controller_ref => erlang:monitor(process, Controller)}};
 
@@ -497,9 +497,9 @@ handle_info({#'basic.deliver'{delivery_tag = Tag}
                       ,payload = Payload
                       }
             }
-            ,State = #{phase := init
-                      ,caller := Pid
-                      }) ->
+           ,State = #{phase := init
+                     ,caller := Pid
+                     }) ->
     gen_server:reply(Pid, {ok, self()}),
     case decode_frame(Payload) of
         {ok, {amqp_dist, confirmed}} ->
@@ -514,10 +514,10 @@ handle_info({#'basic.deliver'{delivery_tag = Tag}
                       ,payload = Payload
                       }
             }
-            ,State = #{phase := handshake
-                      ,remote_queue := Queue
-                      ,data := QData
-                      }) ->
+           ,State = #{phase := handshake
+                     ,remote_queue := Queue
+                     ,data := QData
+                     }) ->
     bump_stat(?POS_RECV, byte_size(Payload)),
     case decode_frame(Payload) of
         {ok, Data} when is_binary(Data); is_list(Data) ->
@@ -532,10 +532,10 @@ handle_info({#'basic.deliver'{delivery_tag = Tag}
                       ,payload = Payload
                       }
             }
-            ,State = #{phase := connected
-                      ,remote_queue := Queue
-                      ,receiver := Receiver
-                      }) ->
+           ,State = #{phase := connected
+                     ,remote_queue := Queue
+                     ,receiver := Receiver
+                     }) ->
     bump_stat(?POS_RECV, byte_size(Payload)),
     case decode_frame(Payload) of
         {ok, keep_alive} ->
@@ -677,7 +677,7 @@ code_change(_OldVsn, State, _Extra) ->
 %% ------------------------------------------------------------------
 
 
--spec encode(term()) -> kz_term:ne_binary().
+-spec encode(term()) -> binary().
 encode(Term) ->
     term_to_binary(Term).
 
@@ -1080,8 +1080,8 @@ receiver(Pid, Receiver) ->
     gen_server:call(Pid, {receiver, Receiver}).
 
 send_pending(Receiver, {{value, Value}, Queue}) ->
-     Receiver ! {data, self(), Value},
-     send_pending(Receiver, queue:out(Queue));
+    Receiver ! {data, self(), Value},
+    send_pending(Receiver, queue:out(Queue));
 send_pending(_Receiver, {empty, _Queue}) -> ok.
 
 start_amqp(State) ->
@@ -1099,10 +1099,13 @@ start_amqp(State) ->
             {error, Exception}
     end.
 
+%% Return the fold's accumulated #{} map, never the {ok, Map} wrapper;
+%% start_amqp re-wraps the successful fold result in {ok, _} so all
+%% callers ({init/1}, c4_reopen_retry) keep the established contract.
 start_amqp_fold(Fun, State) ->
     case Fun(State) of
-       #{} = Map -> Map;
-       _ -> State
+        #{} = Map -> Map;
+        _ -> State
     end.
 
 open_channel(State = #{connection := Connection}) ->
@@ -1172,12 +1175,23 @@ queue_name(#{connection_label := Label, node := Node, action := Action}) ->
 %% also see. Handshake-phase nodes restart the whole connection through
 %% the ?PHASE watchdog/connect path; connected-phase nodes are rebuilt
 %% in place.
+%% NOTE (C4 regression, caught by t9_recovery): what must survive the
+%% rebuild is the REMOTE queue -- the peer's queue this node publishes
+%% to, learned during the handshake. The LOCAL queue name is NOT passed
+%% through: declare_queue/1 re-derives it from queue_name/1
+%% (node()+action+peer+self()), which is stable across a rebuild by
+%% construction (see the c4_reopen KDoc). Passing the local `queue` here
+%% and binding it to `remote_queue` in c4_reopen_retry/5 made a
+%% recovered node publish to ITSELF and stop matching the peer's
+%% deliveries (the connected-phase basic.deliver clause matches on
+%% remote_queue), i.e. a silently dead data path in BOTH directions
+%% while phase still read `connected`.
 c4_recover(#{connection := Connection,
              connection_label := Label,
              node := Node,
-             queue := OldQueue,
+             remote_queue := RemoteQueue,
              action := Action} = State) ->
-    case c4_reopen(Connection, Label, Node, OldQueue, Action) of
+    case c4_reopen(Connection, Label, Node, RemoteQueue, Action) of
         {ok, NewState} ->
             ?LOG_INFO("rebuilt channel/queue for ~s (action ~s)",
                       [Node, Action]),
@@ -1213,30 +1227,33 @@ c4_recover(State) ->
 %% wait for the old connection 'DOWN' (confirming ERTS side is gone),
 %% then retry the whole reopen (new connection + declare + consume) on
 %% 405 for a bounded number of attempts, with a settle poll between.
-c4_reopen(Connection, Label, Node, OldQueue, Action) ->
+c4_reopen(Connection, Label, Node, RemoteQueue, Action) ->
     try amqp_connection:close(Connection)
     catch _:_ -> ok
     end,
     wait_down(Connection, 5000, 100),
-    c4_reopen_retry(Label, Node, OldQueue, Action, _AttemptsRemaining = 5).
+    c4_reopen_retry(Label, Node, RemoteQueue, Action, _AttemptsRemaining = 5).
 
 %% NOTE on return shape: start_amqp/1 already returns {ok, Map} (or
 %% {error, _}), so the success path here must return that value as-is --
 %% wrapping it (e.g. {ok, start_amqp(...)}) produces {ok, {ok, Map}} and
 %% c4_swap/2 crashes on maps:merge(badmap). C4 regression caught by the
 %% t9_recovery integration test.
-c4_reopen_retry(_Label, _Node, _OldQueue, _Action, 0) ->
+c4_reopen_retry(_Label, _Node, _RemoteQueue, _Action, 0) ->
     {error, exclusive_queue_reopen_exhausted};
-c4_reopen_retry(Label, Node, OldQueue, Action, AttemptsRemaining) ->
+c4_reopen_retry(Label, Node, RemoteQueue, Action, AttemptsRemaining) ->
     case start_connection(Label) of
         {ok, NewConnection} ->
             CMon = erlang:monitor(process, NewConnection),
             Result =
                 try
+                    %% RemoteQueue is the PEER's queue (learned at
+                    %% handshake); our own `queue` is re-derived by
+                    %% declare_queue/1 and must NOT be seeded here.
                     State0 = #{connection => NewConnection
                               ,connection_label => Label
                               ,node => Node
-                              ,remote_queue => OldQueue
+                              ,remote_queue => RemoteQueue
                               ,action => Action
                               ,phase => connected
                               },
@@ -1246,9 +1263,9 @@ c4_reopen_retry(Label, Node, OldQueue, Action, AttemptsRemaining) ->
                         {error, {setup_failed, Class, Reason}}
                 end,
             case Result of
-                {ok, _} = Ok ->
+                {ok, Map} when is_map(Map) ->
                     erlang:demonitor(CMon, [flush]),
-                    Ok;
+                    {ok, Map};
                 {error, _} = Err ->
                     case reopen_405_retryable(Err)
                         andalso AttemptsRemaining > 1 of
@@ -1260,7 +1277,7 @@ c4_reopen_retry(Label, Node, OldQueue, Action, AttemptsRemaining) ->
                             erlang:demonitor(CMon, [flush]),
                             catch amqp_connection:close(NewConnection),
                             timer:sleep(500),
-                            c4_reopen_retry(Label, Node, OldQueue, Action,
+                            c4_reopen_retry(Label, Node, RemoteQueue, Action,
                                             AttemptsRemaining - 1);
                         false ->
                             erlang:demonitor(CMon, [flush]),
@@ -1372,13 +1389,56 @@ acceptor_broker_params(Label) ->
 %% handle, not channel-bound -- preserving them keeps the ERTS dist
 %% connection (and the {data, ...} flow) alive across the recovery.
 c4_swap(NewState, OldState) ->
+    %% C4 (regression caught by t9_recovery): drop the monitors on the
+    %% ABANDONED channel/connection before installing the new ones.
+    %%
+    %% c4_reopen closes the old broker connection, so its 'DOWN' is
+    %% already in flight (wait_down/3 consumes only ITS OWN monitor's
+    %% message; the node's original connection_ref monitor fires
+    %% independently and its 'DOWN' queues in our mailbox). Once this
+    %% swap installs the new connection/channel, that stale 'DOWN' no
+    %% longer matches the specific connection clause and falls through
+    %% to the catch-all `{'DOWN',...} -> State#{heartbeat => false}`.
+    %% Because publish/2's first clause is
+    %%   publish(_Data, #{heartbeat := false}) -> {0, 0}
+    %% the node then SILENTLY STOPS PUBLISHING while still reporting
+    %% phase `connected` and staying in nodes(): inbound deliveries keep
+    %% arriving, every outbound dist frame is dropped on the floor, and
+    %% the peer just times out. Demonitoring with [flush] here removes
+    %% both the monitor and any already-queued 'DOWN' for the old
+    %% resources, so only the LIVE channel/connection can ever trigger
+    %% the loss paths.
+    _ = demonitor_old(OldState, channel_ref),
+    _ = demonitor_old(OldState, connection_ref),
+    %% `exchange` is part of the node's identity, not of the rebuilt
+    %% resource set: c4_reopen_retry/5 seeds only what start_amqp/1
+    %% needs, so without carrying it over the recovered state loses the
+    %% key that publish/2's routing clause matches on
+    %%   publish(Data, #{channel := _, queue := _, exchange := X,
+    %%                   remote_queue := _})
+    %% and every post-rebuild send dies with function_clause (regression
+    %% caught by t9_recovery once the heartbeat gate above stopped
+    %% masking it by silently dropping the publish).
     KeepKeys = [caller, controller, controller_ref, receiver, receiver_ref,
-                data],
+                data, exchange],
     NewState1 = maps:merge(NewState, maps:with(KeepKeys, OldState)),
     %% The recovered resource set is always connected-capable; force the
     %% phase so the deliver clauses route to Receiver again. NewState
     %% came from start_amqp with phase => connected already; keep it.
-    NewState1#{phase => connected}.
+    %%
+    %% `heartbeat` is reset for the same reason as the demonitors above:
+    %% a loss path may have latched it false, and publish/2 treats
+    %% heartbeat=false as "drop every outbound frame silently". The
+    %% rebuilt resource set can publish, so the flag must say so.
+    NewState1#{phase => connected, heartbeat => true}.
+
+%% C4: drop a monitor carried in the OLD state (if any), flushing any
+%% 'DOWN' it already delivered into our mailbox. See c4_swap/2.
+demonitor_old(OldState, Key) ->
+    case maps:get(Key, OldState, undefined) of
+        Ref when is_reference(Ref) -> erlang:demonitor(Ref, [flush]);
+        _ -> ok
+    end.
 
 declare_queue(State = #{channel := Channel}) ->
     #'queue.declare_ok'{queue = Q} = amqp_channel:call(Channel, queue_declare_cmd(State)),
