@@ -132,7 +132,11 @@ Remaining open: the original C/M/m review items are all landed. What is now open
 above never covered, and the rebase silently regressed the C4 recovery path. One C4
 fix has landed (commit `493094d`); the rest is triage + coverage for the merged
 surface. See "Phase 16" at the end of this document. **The branch is NOT
-merge-ready until Phase 16 is closed** — it is currently verified on OTP 28 only.
+merge-ready until Phase 16 is closed.** Cross-version verification (16.5) is now
+DONE: EUnit 126/126 and CT 19/19 (x2), measured on OTP 26.2.5 / 27.3.4.15 /
+28.5.0.4 with a live broker, with `t1_cross_version` confirmed to have actually run
+rather than skipped. Still open: 16.2 (`send_mode` m7 violation + dishonest guard),
+16.3 (`async` f_send contract), 16.4 (`stats` coverage), 16.6 (hygiene).
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -2430,19 +2434,81 @@ Tasks:
       row survives a rebuild. Confirm counters are continuous across recovery (or
       document that they reset) — `t9_recovery` is the natural place to assert it.
 
-## 16.5 — Cross-version verification (OPEN, blocking)
+## 16.5 — Cross-version verification (DONE)
 
-**Every phase above claims "green on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4". Phase 16 has
-only been verified on 28.5.0.4.** All three toolchains are installed
-(`/home/james/local/lib/erlangs/`) and `_build/otp26`, `_build/otp27`, `_build/otp28`
-all exist, so this is just a matter of running it.
+Ran with a live broker on localhost:5672. **Result: green on all three majors, and
+the cross-version case was confirmed to have actually run, not skipped.**
 
-Tasks:
-- [ ] `rebar3 as otp26 do eunit, ct` and `as otp27 do eunit, ct` with a live broker.
-- [ ] Confirm the cross-version CT case actually *runs* rather than skipping —
-      `cross_otp_ready/1` silently skips unless both OTP installs **and** both
-      `_build` trees are present, so a green run does not by itself prove coverage.
-- [ ] Only then restore the "green on 26/27/28" claim for Phase 16.
+| Profile | OTP        | EUnit   | CT (x2) | `t1_cross_version` |
+|---------|------------|---------|---------|--------------------|
+| otp26   | 26.2.5     | 126/126 | 19/19   | `=result ok` (ran) |
+| otp27   | 27.3.4.15  | 126/126 | 19/19   | `=result ok` (ran) |
+| otp28   | 28.5.0.4   | 126/126 | 19/19   | `=result ok` (ran) |
+
+- [x] `as otp26` / `as otp27` eunit + ct with a live broker.
+- [x] Cross-version case verified to RUN, not skip. "All N tests passed" counts
+      skips as passes, so the CT summary line cannot settle this. The check that
+      does: `awk '/^=case/{c=$2} /^=result/{if(c ~ /t1_cross_version/) print $2}'`
+      over `lib.amqp_dist.logs/run.*/suite.log`. Corroborated in the per-case HTML
+      by two `peer cmd:` lines naming *different* `erlangs/<vsn>/bin/erl` binaries.
+- [x] "Green on 26/27/28" claim restored for Phase 16 — now measured, not inherited.
+
+### 16.5.a — The vendored `./rebar3` is broken on ALL THREE majors (NEW, defect)
+
+`Makefile` sets `REBAR = ./rebar3`, but the committed escript fails to boot on 26,
+27 **and** 28:
+
+```
+beam/beam_load.c: Error loading module rebar3:
+  please re-compile this module with an Erlang/OTP 28 compiler   # on 28!
+```
+
+It is not an OTP-26-only problem, so it is *not* an instance of the OTP-19285
+long-atom issue Phase 0 documented — `./rebar3` cannot run anywhere. **No green run
+ever recorded in this PLAN can have come from `make`.** They must all have come from
+a rebar3 on `$PATH`. `~/.local/bin/rebar3` is 3.27.0 and self-bootstraps correctly on
+all three (it matches the version named in `rebar.config`'s profile comment); that is
+what produced the table above.
+
+This retro-explains 16.6's "`Makefile` edit hardcoding `/home/james/.local/bin/rebar3`
+appeared and then reverted": it was someone making the build work. The hardcode is
+still wrong to commit (it is machine-specific), but the underlying defect is real and
+the `Makefile` is currently a trap for anyone running `make`. Fix by repairing or
+removing the vendored escript, not by hardcoding a path.
+
+### 16.5.b — `t1_cross_version` hardcodes the pair `[otp26, otp28]` (coverage note)
+
+The profile under test does not select the peer pair: `Profiles = [otp26, otp28]` is
+literal, so the otp27 CT run spawns 26↔28 peers exactly like the other two. **OTP 27
+never participates as a cross-version peer; all three runs assert the same pair.**
+
+Measured directly (`erts_internal:get_dflags/0`, this machine):
+
+| OTP       | mandatory     | default         |
+|-----------|---------------|-----------------|
+| 26.2.5    | `0x403070F94` | `0xD07DF7FBC`   |
+| 27.3.4.15 | `0x403070F94` | `0xD07DF7FBC`   |
+| 28.5.0.4  | `0x403070F94` | `0x2D07DF7FBC`  |
+
+**27 is byte-identical to 26**; 28 alone adds `DFLAG_ALTACT_SIG` (`0x2000000000`).
+This confirms the suite's three assertions on real data (mandatory equal across
+majors; mandatory = `?OTP_MANDATORY_DFLAGS`; default delta exactly `ALTACT_SIG`) and
+means 26↔28 *is* the widest span — a 26↔27 or 27↔28 pair would test strictly less.
+
+So coverage is adequate **by luck, not by construction**: nothing asserts 27 sits on
+the 26 side of the split, and the next OTP that moves a flag will make the hardcoded
+pair silently miss it. Cheap fix: derive the pair from the profile under test, or
+add 27 to the tripwire so a future divergence fails loudly instead of going untested.
+
+### 16.5.c — `cross_otp_ready/1` still skips silently (unchanged, now non-blocking)
+
+The trap called out above is real and still present — the predicate returns `false`
+and yields `{skip, ...}` when an OTP install or `_build` tree is missing, which CT
+reports as a pass. It did not bite this run (all three trees populated: 7 ebin dirs +
+harness dir each, verified before running). It will bite on any machine with one
+toolchain, e.g. CI. Worth converting to a hard failure when the OTP install exists
+but its `_build` tree does not, since that combination means "you forgot to build",
+not "this platform can't test it".
 
 ## 16.6 — Hygiene picked up en route (OPEN, low priority)
 
@@ -2455,6 +2521,11 @@ Tasks:
 - [ ] A working-tree `Makefile` edit hardcoding `REBAR = /home/james/.local/bin/rebar3`
       (replacing `./rebar3`) appeared and then reverted during this session. If it
       recurs, it must not be committed — it breaks the build for everyone else.
+      **Root cause found in 16.5.a: the vendored `./rebar3` does not boot on 26, 27
+      OR 28**, so `make` is broken for everyone right now and the hardcode was a
+      workaround. Promote to a real fix (repair/remove the escript, or bootstrap it);
+      the machine-specific path still must not be committed. `Makefile` is currently
+      unmodified in the working tree.
 - [ ] Consider whether `c4_reopen/5` closing the broker connection is safe when that
       connection is **shared**. For `accept`-action nodes the connection comes from
       the acceptor; if it is ever shared across nodes or with the acceptor's own
@@ -2467,7 +2538,9 @@ Tasks:
 1. 16.2 fixed and the m7 guard made honest (fails loudly on an unloaded app).
 2. 16.3 resolved with written grounding — handshake-path send semantics settled.
 3. 16.4 stats covered by EUnit; C4-interaction assertion added.
-4. Full EUnit + CT green on **OTP 26.2.5, 27.3.4.15 and 28.5.0.4** with a live broker,
-   CT run at least twice (these multi-VM cases are timing-sensitive).
+4. ~~Full EUnit + CT green on **OTP 26.2.5, 27.3.4.15 and 28.5.0.4** with a live broker,
+   CT run at least twice (these multi-VM cases are timing-sensitive).~~ **DONE (16.5)** —
+   EUnit 126/126 and CT 19/19 on each major, CT run twice per major, live broker,
+   cross-version case verified to run. Must be re-run after 16.2/16.3/16.4 land.
 5. The summary table gains rows for `send_mode` and `stats` so the merged surface is
    documented to the same standard as the reviewed surface.
