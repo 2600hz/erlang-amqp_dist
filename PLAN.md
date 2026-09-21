@@ -120,12 +120,19 @@ with `net_kernel:connecttime()` (the very budget net_kernel passes to
 `Mod:setup/5` — never below it) with a clean `{error, timeout}` instead of a
 non-OTP caller exit. The 5 s default that could fire before the 7 s OTP timer on a
 slow broker is gone from the handshake path. EUnit 125/125, CT 18/18. See the m1
-section and "Phase 14 status (m1)" below. **This closes the last open item in the
-plan.**
+section and "Phase 14 status (m1)" below. **This closed the last open item of the
+original review** (Phase 16 was opened later by the `origin/master` rebase).
 
-Remaining open: none — all C/M/m items from the summary table are landed and green
-on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4 (T8 duplicate-name parity remains a recorded
-follow-up, see Phase 0).
+**Phase 15 — T8 duplicate-name parity is complete** (commit `a73b7b6`). See the T8
+section.
+
+Remaining open: the original C/M/m review items are all landed. What is now open is
+**Phase 16 — rebase reconciliation**: this branch has been rebased onto
+`origin/master`, which brought in two features (`send_mode`, `stats`) that the review
+above never covered, and the rebase silently regressed the C4 recovery path. One C4
+fix has landed (commit `493094d`); the rest is triage + coverage for the merged
+surface. See "Phase 16" at the end of this document. **The branch is NOT
+merge-ready until Phase 16 is closed** — it is currently verified on OTP 28 only.
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -2269,3 +2276,198 @@ The following are not fixes, but verification steps to run as issues are address
 6. `init:stop()`/net_kernel stop with active connections (m5).
 7. Run with `heartbeat_labels` filtered and unfiltered; compare defaults from `.app.src`
    vs unloaded-environment behavior (m7).
+
+---
+
+# Phase 16 — rebase reconciliation (OPEN)
+
+Status: **OPEN**. This is the only thing standing between `preso2026` and a merge.
+
+## Why this phase exists
+
+`preso2026` was rebased onto `origin/master` (29 commits ahead; `origin/master` is an
+ancestor of `HEAD`). The rebase pulled in two features that landed on master *after*
+this review was written and which **no section above covers**:
+
+| master commit | feature | PLAN coverage before Phase 16 |
+|---------------|---------|-------------------------------|
+| `34cad15` | `send_mode`: configurable async/sync send dispatch | none (0 mentions) |
+| `0c1276a` | `stats`: per-link byte counters in a shared ETS table | none (0 mentions) |
+| `e1a1a5c` | `pre_node_up`/`post_node_up` | none (0 mentions) |
+
+The rebase also **silently regressed C4** (Phase 4), which the `t9_recovery` CT case
+caught. That regression is fixed (commit `493094d`) but its root causes tell us where
+else to look: the merge interleaved master's changes with the Phase 1–15 work inside
+`amqp_dist_node.erl` without anyone re-reading the combined result.
+
+## 16.1 — C4 rebase regression (DONE, commit `493094d`)
+
+`t9_recovery` failed after the rebase. Three stacked defects in the C4 recovery path,
+each masking the next — all in `amqp_dist_node.erl`:
+
+1. **`start_amqp/1` return shape.** The fold result was returned bare while `init/1`
+   and `c4_reopen_retry/5` both expect `{ok, Map}` → intermittent `{badmap,_}` /
+   `case_clause` mid-rebuild. (A half-finished refactor on the branch; its stale
+   comment still claimed the plain-map contract.)
+2. **Local queue bound to `remote_queue`.** `c4_recover/1` destructured
+   `queue := OldQueue` (our own queue) and `c4_reopen_retry/5` bound it to
+   `remote_queue` (the peer's queue). A recovered node published **to itself** and
+   stopped matching the peer's deliveries (the connected-phase `basic.deliver` clause
+   matches on `remote_queue`).
+3. **Stale monitors left armed in `c4_swap/2`** — *the actual cause of the hang*.
+   `c4_reopen` closes the old connection, so the node's original `connection_ref`
+   `'DOWN'` is already in flight (`wait_down/3` only consumes its own monitor's
+   message). Post-swap it no longer matches the specific connection clause, falls
+   through to the catch-all `-> State#{heartbeat => false}`, and because
+   `publish/2`'s first clause is `publish(_Data, #{heartbeat := false}) -> {0, 0}`,
+   **every outbound frame was silently dropped** while phase still read `connected`
+   and the peer stayed in `nodes()`.
+4. **`exchange` key dropped by `c4_swap/2`** — surfaced only once (3) stopped
+   swallowing publishes; every post-rebuild send then died with `function_clause`.
+
+Lesson for the rest of this phase: `heartbeat => false` is a **silent, sticky,
+global publish kill-switch** reachable from three catch-all `'DOWN'` clauses. Any
+future recovery/teardown path must be audited against it.
+
+## 16.2 — `send_mode` is undocumented and violates the m7 invariant (OPEN, defect)
+
+**Verified defect.** Phase 9 (m7) established `default_value/1` as the single source
+of truth for env defaults, guarded by `m7_app_env_matches_defaults_test`. The merged
+`send_mode` key breaks it:
+
+```
+default_value(send_mode) = undefined      % absent from default_value/1
+env send_mode            = {ok, async}    % present in .app.src
+```
+
+Running the m7 test with the app actually loaded fails:
+
+```
+amqp_dist env send_mode diverges from default_value/1: env=async default=undefined
+```
+
+**The guard does not catch this**, which is the more serious half. `m7_env_keys/0`
+asks `application:get_key(amqp_dist, env)` and falls back to a **hardcoded key list**
+when the app is not loaded — and under the eunit runner the app is *not* loaded, so
+the fallback list (which omits `send_mode`) is what actually runs. EUnit reports
+126/126 green while the invariant is violated.
+
+Tasks:
+- [ ] Add a `default_value(send_mode) -> async.` clause (mirroring
+      `?AMQP_DIST_SEND_MODE_DEFAULT` in `amqp_dist.hrl`, so the hrl macro and
+      `default_value/1` agree — the same one-source-of-truth rule m7 imposed).
+- [ ] Fix `m7_env_keys/0` so a missing app load cannot silently shrink the key set:
+      `application:load(amqp_dist)` in the test setup and **fail** if the env is still
+      unavailable, rather than falling back to a stale hardcoded list. The hardcoded
+      fallback is the actual bug — it let a new env key land uncovered.
+- [ ] Re-check every `.app.src` key against `default_value/1` once the guard is honest
+      (`name_claim_timeout_ms` is also worth confirming — it is in both, but was never
+      audited by the m7 phase, which predates it).
+- [ ] Document `send_mode` in the m7 section's key table.
+
+## 16.3 — `send_mode = async` changes the f_send contract (OPEN, needs analysis)
+
+Not yet analysed; **potentially a correctness issue**, not a nit. `amqp_dist_node:send/2`:
+
+```erlang
+sync  -> gen_server:call(Pid, {send, Data}, 'infinity');
+async -> gen_server:cast(Pid, {send, Data});
+```
+
+`async` is the shipped default. A `cast` **always returns `ok` immediately**, so:
+
+- The M1 work (Phase 5) normalized the f_send return vocabulary so
+  `dist_util:to_port/3` can never see a bad value. Under `async` the return value is
+  now unconditionally `ok` — M1's normalization is bypassed, and a genuine publish
+  failure is invisible to `dist_util`, which believes the frame was sent.
+- The m3 work (Phase 11) routes `basic.return` into a bounded retry. That still
+  functions (it is driven by the broker's return, not the send return), but the
+  back-pressure M1/m1 assumed is gone: an unbounded send burst now queues in the
+  node's mailbox with no flow control.
+- The m1 work (Phase 14) deliberately made the handshake-path call `'infinity'` to
+  match the reference carrier. Under `async` the handshake path does not block at all.
+
+Tasks:
+- [ ] Determine whether the handshake path (`setup/1`, and `send/2` while
+      `phase =/= connected`) must force `sync` regardless of the configured mode. The
+      reference `inet_tcp_dist` f_send is a synchronous `inet_tcp:send/2`; dist_util
+      assumes a send that reports failure. Strong prior: **handshake must be sync**,
+      data plane may be async.
+- [ ] Decide whether `async` is an appropriate *default* given M1/m1. If the default
+      flips to `sync`, coordinate with master (this is a shared key).
+- [ ] Write the OTP-expert grounding into a new `send_mode` section the way every
+      other item here is grounded, rather than leaving the merged feature unreviewed.
+
+Note: during the 16.1 investigation, pinning the CT suite to `send_mode = sync` did
+**not** change the `t9_recovery` outcome, so `async` is not implicated in that bug.
+This item is open on contract grounds, not because of an observed failure.
+
+## 16.4 — `stats` ETS table is untested (OPEN, coverage gap)
+
+`0c1276a` added per-link byte counters in a shared public ETS table
+(`ensure_stats_table/0`, `bump_stat/2`, `read_stats/1`, `drop_stats_row/0`).
+Coverage today:
+
+```
+read_stats   eunit:0  ct:0
+bump_stat    eunit:0  ct:0
+STATS_TAB    eunit:0  ct:0
+```
+
+Zero. Worth pinning because the table is `public` with `write_concurrency`, created
+racily by whichever link gets there first, and `stats/1` is what
+`net_kernel:nodes_info/0` reads.
+
+Tasks:
+- [ ] EUnit: `ensure_stats_table/0` is idempotent under a concurrent-creation race
+      (the `badarg` swallow path); `bump_stat/2` creates a missing row via the
+      `update_counter` default tuple (the hot-reload case the comment describes);
+      `drop_stats_row/0` on a missing table/row is silent; `stats/1` returns the
+      legacy `{ok, Recv, Sent, false}` 4-tuple.
+- [ ] Confirm `terminate/2` → `drop_stats_row/0` actually runs on every stop path, so
+      a long-lived node does not leak one ETS row per dead link.
+- [ ] Check the interaction with C4: `c4_swap/2` keeps the same node pid, so the stats
+      row survives a rebuild. Confirm counters are continuous across recovery (or
+      document that they reset) — `t9_recovery` is the natural place to assert it.
+
+## 16.5 — Cross-version verification (OPEN, blocking)
+
+**Every phase above claims "green on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4". Phase 16 has
+only been verified on 28.5.0.4.** All three toolchains are installed
+(`/home/james/local/lib/erlangs/`) and `_build/otp26`, `_build/otp27`, `_build/otp28`
+all exist, so this is just a matter of running it.
+
+Tasks:
+- [ ] `rebar3 as otp26 do eunit, ct` and `as otp27 do eunit, ct` with a live broker.
+- [ ] Confirm the cross-version CT case actually *runs* rather than skipping —
+      `cross_otp_ready/1` silently skips unless both OTP installs **and** both
+      `_build` trees are present, so a green run does not by itself prove coverage.
+- [ ] Only then restore the "green on 26/27/28" claim for Phase 16.
+
+## 16.6 — Hygiene picked up en route (OPEN, low priority)
+
+- [ ] `test/amqp_dist_SUITE.erl:1031` — unused variable `Dir` (compiler warning on
+      every build). Pre-existing, unrelated to any phase.
+- [ ] `amqp_dist_node.erl` carried a `-spec encode(term()) -> kz_term:ne_binary()`
+      referencing `kz_term`, which is **not a dependency of this repo** (corrected to
+      `binary()` in `493094d`). Worth grepping for other `kz_*` leakage from the
+      Kazoo tree.
+- [ ] A working-tree `Makefile` edit hardcoding `REBAR = /home/james/.local/bin/rebar3`
+      (replacing `./rebar3`) appeared and then reverted during this session. If it
+      recurs, it must not be committed — it breaks the build for everyone else.
+- [ ] Consider whether `c4_reopen/5` closing the broker connection is safe when that
+      connection is **shared**. For `accept`-action nodes the connection comes from
+      the acceptor; if it is ever shared across nodes or with the acceptor's own
+      discovery consumer, one node's recovery would tear down the others. Not
+      observed in `t9_recovery` (which has a single link), so this is a design
+      question, not a known bug — but it should be answered explicitly.
+
+## Definition of done for Phase 16
+
+1. 16.2 fixed and the m7 guard made honest (fails loudly on an unloaded app).
+2. 16.3 resolved with written grounding — handshake-path send semantics settled.
+3. 16.4 stats covered by EUnit; C4-interaction assertion added.
+4. Full EUnit + CT green on **OTP 26.2.5, 27.3.4.15 and 28.5.0.4** with a live broker,
+   CT run at least twice (these multi-VM cases are timing-sensitive).
+5. The summary table gains rows for `send_mode` and `stats` so the merged surface is
+   documented to the same standard as the reviewed surface.
