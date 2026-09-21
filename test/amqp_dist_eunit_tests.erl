@@ -593,10 +593,38 @@ safe_send_accepts_iolist_and_binary_test() ->
     %% M2/M1: safe_send/2 must accept iolists AND bare binaries
     %% (iolist_to_binary normalization), and a dead node must yield
     %% {error, closed}, not a crash in the controller loop.
-    Dead = spawn(fun() -> ok end),   % exits immediately after spawn
-    timer:sleep(50),
-    ?assertMatch({error, closed}, amqp_dist:safe_send(Dead, [<<"n">>, "ode"])),
-    ?assertMatch({error, closed}, amqp_dist:safe_send(Dead, <<"node">>)),
+    %%
+    %% origin/master merged `send_mode': the default `async' dispatch is
+    %% a fire-and-forget cast that returns `ok' even for a dead node, so
+    %% the M1 contract shapes ({error, closed} for a dead target) only
+    %% exist on the SYNC call path. Run the pin under sync mode and
+    %% restore the default after.
+    amqp_dist:set_send_mode(sync),
+    try
+        Dead = spawn(fun() -> ok end),   % exits immediately after spawn
+        timer:sleep(50),
+        ?assertMatch({error, closed}, amqp_dist:safe_send(Dead, [<<"n">>, "ode"])),
+        ?assertMatch({error, closed}, amqp_dist:safe_send(Dead, <<"node">>))
+    after
+        amqp_dist:set_send_mode(async)
+    end,
+    ok.
+
+%% The async (default) send path is fire-and-forget: a dead node's cast
+%% is silently dropped and safe_send returns ok -- never a crash. This
+%% pins the origin/master send_mode merge: the async default must not
+%% break the f_send framing path (to_port accepts `ok'), just lose the
+%% synchronous error report.
+safe_send_async_dead_node_test() ->
+    amqp_dist:set_send_mode(async),
+    try
+        Dead = spawn(fun() -> ok end),
+        timer:sleep(50),
+        ?assertEqual(ok, amqp_dist:safe_send(Dead, [<<"n">>, "ode"])),
+        ?assertEqual(ok, amqp_dist:safe_send(Dead, <<"node">>))
+    after
+        amqp_dist:set_send_mode(async)
+    end,
     ok.
 
 safe_recv_dead_node_test() ->
@@ -677,9 +705,18 @@ m1_setup_waits_past_5s_test_() ->
 %% 2-arity call (5 s default) is caught by the two behavioral 6 s tests
 %% above; this pins the messages themselves.
 m1_handshake_call_args_test() ->
+    %% A bare `send/2` on the DEFAULT async cast path is a fire-and-forget
+    %% cast: it returns `ok` immediately and the call never reaches the
+    %% callee (origin/master send_mode merge). Run the send-pinning under
+    %% sync mode, then restore the default.
     Parent = self(),
     Stub = spawn_link(fun() -> m1_capture_stub(Parent) end),
-    ?assertEqual(ok, amqp_dist_node:send(Stub, <<"x">>)),
+    amqp_dist:set_send_mode(sync),
+    try
+        ?assertEqual(ok, amqp_dist_node:send(Stub, <<"x">>))
+    after
+        amqp_dist:set_send_mode(async)
+    end,
     ?assertEqual(ok, amqp_dist_node:setup(Stub)),
     ?assertEqual({ok, [102]}, amqp_dist_node:recv(Stub, 0, 1000)),
     receive {m1_arg, {send, <<"x">>}} -> ok

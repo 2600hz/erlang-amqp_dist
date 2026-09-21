@@ -14,6 +14,7 @@
 %%
 
 -export([listen/1
+        ,listen/2
         ,accept/1
         ,accept_connection/5
         ,setup/5
@@ -193,8 +194,78 @@ wrap_creation(_Cr) ->
 %% ------------------------------------------------------------
 %% Create the listen socket, i.e. the port that this erlang
 %% node is accessible through.
+%%
+%% T8 (PLAN.md): this is also where a duplicate node name is refused.
+%%
+%% net_kernel tries `Mod:listen(Name, Host)` FIRST and only falls back
+%% to `Mod:listen(Name)` on error:undef (net_kernel.erl
+%% 26.2.5:2121-2124 / 27.3.4.15:2642-2645 / 28.5.0.4:2659-2662 --
+%% identical). listen/2 is the arity we want: the claim queue name must
+%% be built from the node identity, and `node()` is still
+%% `nonode@nohost` at this point (set_node/erlang:setnode runs only
+%% AFTER a successful listen), so Host has to come from net_kernel
+%% rather than from the runtime. listen/1 is kept for the legacy path
+%% and derives the host the same way the acceptor does.
+%%
+%% Return vocabulary (OTP-expert, verified on 26.2.5/27.3.4.15/28.5.0.4):
+%%   {error, duplicate_name} -> net_kernel prints, verbatim,
+%%       "Protocol 'amqp': the name <node> seems to be in use by
+%%        another Erlang node" and aborts the boot (halt(1) on the
+%%       -name/-sname path; {error,badarg} -> nodistribution for a
+%%       runtime net_kernel:start/2). This is the exact inet_tcp
+%%       parity the task asks for -- the message text and the abort are
+%%       net_kernel's, not ours.
+%%   {error, Other}          -> "register/listen error: Other" (stdout).
+%% NOTE: net_kernel does NOT call Mod:close/1 when listen returns an
+%% error, so every failure path here must clean up after itself.
 %% ------------------------------------------------------------
 listen(Name) ->
+    listen(Name, default_host()).
+
+listen(Name, Host) ->
+    %% Any error:undef escaping this function would make net_kernel
+    %% silently retry Mod:listen/1 and then report the misleading
+    %% "Protocol 'amqp': not supported"; keep it impossible.
+    try do_listen(Name, Host)
+    catch
+        error:undef:ST -> {error, {amqp_dist_undef, ST}}
+    end.
+
+do_listen(Name, Host) ->
+    %% T8: the listen-time name PROBE (fail-open when the broker is
+    %% down: this carrier boots ahead of its broker) followed by the
+    %% VM-lifetime name CLAIM (the actual exclusivity).
+    case amqp_dist_acceptor:verify_name(Name, Host) of
+        duplicate ->
+            %% Another live node owns this name. Fail the boot the way
+            %% the reference carrier does. Nothing to clean up: the
+            %% probe closed its own connection, and we have NOT started
+            %% an acceptor yet (so this VM never publishes a discovery
+            %% heartbeat under a name it does not own).
+            {error, duplicate_name};
+        _OkOrUnavailable ->
+            %% Probe said free or could not prove it (fail open). Take
+            %% the authoritative VM-lifetime claim: the dedicated holder
+            %% keeps the exclusive name queue for the VM's lifetime; a
+            %% 405 here (duplicate) means another VM is really holding
+            %% the name (e.g. the probe raced a concurrent boot).
+            case amqp_dist_acceptor:hold_name_claim(Name, Host) of
+                ok ->
+                    do_listen_after_claim(Name);
+                duplicate ->
+                    {error, duplicate_name};
+                {unavailable, _} ->
+                    %% Broker down/unreachable: FAIL OPEN (boot
+                    %% unclaimed; the acceptor reconnect loop + a
+                    %% re-claim retry catch the collision once the
+                    %% broker appears).
+                    do_listen_after_claim(Name);
+                {error, Reason} ->
+                    {error, {name_claim_failed, Reason}}
+            end
+    end.
+
+do_listen_after_claim(Name) ->
     case create_acceptor(Name) of
         {ok, Pid} ->
             {ok, {#fake_socket{name=Name, mypid=Pid}
@@ -206,7 +277,16 @@ listen(Name) ->
                  ,creation()
                  }
             };
-        Else -> Else
+        Else ->
+            Else
+    end.
+
+%% The host part for the legacy listen/1 path, mirroring
+%% amqp_dist_acceptor:init/1's own node-name construction.
+default_host() ->
+    case inet_db:res_option(domain) of
+        [] -> inet_db:gethostname();
+        Domain -> inet_db:gethostname() ++ "." ++ Domain
     end.
 
 create_acceptor(Name) ->
@@ -366,6 +446,15 @@ do_setup(Kernel, Node, Type, MyNode, _LongOrShortNames, SetupTime) ->
 %% {gen_server,call,...}}` because the stop reason is not `{shutdown,_}`
 %% and the exit signal beats the reply).
 close(#fake_socket{name = _Name}) ->
+    close_acceptor();
+close(_Other) ->
+    ok.
+
+close_acceptor() ->
+    %% T8: release the VM-lifetime name claim first (so the broker
+    %% deletes the exclusive queue and the name is reusable after a
+    %% clean shutdown), then stop the acceptor.
+    amqp_dist_acceptor:release_name_claim(),
     case whereis(amqp_dist_acceptor) of
         undefined ->
             ok;
@@ -378,9 +467,7 @@ close(#fake_socket{name = _Name}) ->
                 error:badarg -> ok
             end,
             ok
-    end;
-close(_Other) ->
-    ok.
+    end.
 
 
 split_node([Chr|T], Chr, Ack) -> [lists:reverse(Ack)|split_node(T, Chr, [])];

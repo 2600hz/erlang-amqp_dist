@@ -20,6 +20,7 @@
                   {pause_before_reconnect_ms, 15000},
                   {server_call_timeout_ms, 750},
                   {send_mode, async},
+                  {name_claim_timeout_ms, 5000},
                   {max_payload_size, 67108864}
               ]},
               {modules,[]},

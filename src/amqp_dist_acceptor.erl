@@ -27,6 +27,20 @@
 -export([stop/0, stop/1]).
 -export([acceptor/1, acceptor/2]).
 
+%% T8 (PLAN.md): node-name ownership claim / verification, used from
+%% amqp_dist:listen/1,2. hold_name_claim/2 is the VM-lifetime claim: it
+%% declares the exclusive name queue on a dedicated raw-socket holder
+%% process (NOT on the acceptor's broker connection), so an acceptor
+%% self-heal (C1) can never self-collide with it and a same-name second
+%% VM is refused at listen time. verify_name/2,3 is the pure probe
+%% (used for introspection / tests); raw_probe/1 is the boot-safe AMQP
+%% 0-9-1 client (no OTP apps).
+-export([verify_name/2, verify_name/3, raw_probe/1]).
+-export([hold_name_claim/2, release_name_claim/0]).
+
+%% The VM-lifetime claim holder's identity key in the persistent store.
+-define(NAME_CLAIM_KEY, {?MODULE, name_claim}).
+
 -ifdef(TEST).
 -export([best_node/1
         ,node_reachable/1
@@ -36,6 +50,8 @@
         ,default_value/1
         ,decode_frame/1
         ,decode_frame/2
+        ,claim_queue_name/2
+        ,claim_node_name/2
         ]).
 -endif.
 
@@ -326,15 +342,29 @@ handle_info({'heartbeat', Ref, Uri}, #{connections := Connections} = State) ->
         _Other -> {noreply, State}
     end;
 
-handle_info('start', State) ->
-    spawn(fun() -> start_connections() end),
-    {noreply, State};
-
 handle_info({#'basic.consume'{}, _Pid}, State) ->
     {noreply, State};
 
 %% @private
 handle_info(#'basic.consume_ok'{}, State) ->
+    {noreply, State};
+
+handle_info('start', State) ->
+    %% T8: post-boot duplicate-name re-claim. The listen-time claim
+    %% (amqp_dist:do_listen) runs before the broker is reachable when
+    %% this carrier boots AHEAD of its broker (fail-open). Now that the
+    %% broker may be up, (re)claim the VM-lifetime name: the
+    %% persistent_term idempotence means a VM that already holds the
+    %% claim (the normal case) is a no-op, while a VM that booted
+    %% unclaimed because the broker was down now takes the claim -- and
+    %% if another VM holds it, THIS VM fails the boot with the canonical
+    %% inet_tcp "name seems to be in use" message + exit 1, before
+    %% publishing a single discovery heartbeat. A still-unreachable
+    %% broker fails open (the acceptor reconnect loop re-invokes this
+    %% path's start_connections; a later reconnect to a broker that now
+    %% shows the name taken halts the same way).
+    _ = start_name_claim_check(),
+    spawn(fun() -> start_connections() end),
     {noreply, State};
 
 handle_info(#'basic.cancel'{consumer_tag = ConsumerTag, nowait = _NoWait}, #{consumer_tags := ConsumerTags} = State) ->
@@ -391,6 +421,30 @@ handle_info({started, #{uri := Uri
 
     Time = maps:get(time, State, #{}),
     UriTime = maps:get(Uri, Time, #{}),
+
+    %% T8: re-claim on every broker connection established. This is the
+    %% authoritative post-boot duplicate gate for a VM that booted
+    %% AHEAD of its broker (listen-time claim failed open): now that a
+    %% broker connection actually exists, (re)take the VM-lifetime name
+    %% claim. hold_name_claim is idempotent per VM (persistent_term) so
+    %% an acceptor C1 self-heal restart re-running this is a NO-OP
+    %% against this VM's own still-held claim -- it can never
+    %% 405/halt during C1. It returns duplicate ONLY when a DIFFERENT
+    %% live VM genuinely owns the name -> this VM must fail the boot
+    %% with the canonical inet_tcp message + exit 1 (nothing published:
+    %% the claim was taken before the first discovery heartbeat).
+    Name = atom_to_list(node()),
+    case catch amqp_dist_acceptor:hold_name_claim(Name, host_part()) of
+        duplicate ->
+            NameStr = atom_to_list(node()),
+            Msg = io_lib:format(
+                    "Protocol 'amqp': the name ~s seems to be in use by another Erlang node~n",
+                    [NameStr]),
+            erlang:display_string(stderr, lists:flatten(Msg)),
+            erlang:halt(1);
+        _Other ->
+            ok
+    end,
 
     {noreply, State#{connections => Connections#{Uri => Broker}
                     ,consumer_tags => ConsumerTags#{ConsumerTag => Uri}
@@ -613,6 +667,741 @@ amqp_connection_start(Params) ->
         _E:Reason:_ST ->
             ?LOG_ERROR("error starting amqp connection : ~p", [{_E, Reason}]),
             {error, Reason}
+    end.
+
+%% ====================================================================
+%% T8 (PLAN.md): duplicate node name -- raw AMQP 0-9-1 name probe
+%% ====================================================================
+%%
+%% The reference carrier detects a same-name second boot via epmd: the
+%% (name -> port) registration makes inet_tcp_dist's listen return
+%% {error, duplicate_name}, which net_kernel prints as
+%% "the name ... seems to be in use by another Erlang node" and aborts
+%% (exit 1). With `-no_epmd` there is no registrar, so this carrier
+%% needs its own -- and the broker is the only shared, authoritative
+%% namespace both nodes can see.
+%%
+%% WHY A RAW SASL CLIENT (and not the amqp_client OTP application):
+%% the name check must run inside Mod:listen, i.e. while the kernel
+%% application is still booting. At that point node() is nonode@nohost,
+%% and `application:ensure_all_started/1` BLOCKS FOREVER (the
+%% application_controller is busy booting the very kernel that is
+%% running listen -> circular wait; OTP-expert, verified on
+%% 26.2.5/27.3.4.15/28.5.0.4). `amqp_connection:start/1` calls
+%% ensure_all_started, so the stock client cannot be used in listen.
+%% gen_tcp + the rabbit_common pure encoders (no OTP app involved) work
+%% fine at that point (the `inet` driver is statically linked and
+%% inet_db is up before net_sup starts), which is exactly how
+%% inet_tcp_dist's own listen does its epmd TCP round-trip.
+%%
+%% The mechanism: an `exclusive` queue named deterministically from the
+%% node identity --
+%%
+%%     amqp_dist_name-<name>@<host>
+%%
+%% an exclusive queue is owned by its declaring CONNECTION; a declare
+%% from any OTHER connection fails with AMQP 405 RESOURCE_LOCKED, and
+%% the queue disappears the moment the owning connection drops
+%% (including an abrupt VM kill -- RabbitMQ sees the TCP close). First
+%% boot wins and holds the name for its lifetime; a same-name second
+%% boot is refused; the name frees itself when the owner dies. Exactly
+%% epmd's semantics, broker-scoped.
+%%
+%% WHY A PROBE, NOT A HELD CLAIM: the probe opens a connection, declares
+%% the exclusive queue, and closes it again. `ok` (declare succeeded)
+%% means "the name is FREE", `duplicate` (405) means "the name is
+%% TAKEN", `{unavailable,_}` means "could not prove either" (broker
+%% down/rejecting). It does NOT hold a claim, because the name's real
+%% per-boot resource is the acceptor's own discovery queue, and per-C1
+%% the acceptor must be able to restart without self-colliding with a
+%% claim it left behind. The claim semantics are "whoever boots first
+%% publishes first"; the probe only guards against a SECOND node with
+%% the same name booting while the FIRST is alive.
+%%
+%% FAIL-CLOSED vs FAIL-OPEN: ONLY a definite 405 RESOURCE_LOCKED is
+%% "duplicate". An unreachable or refusing broker is an infrastructure
+%% fault -- this carrier is designed to boot AHEAD of its broker (the
+%% acceptor reconnect loop, PLAN m3/C3 staggered-startup scenarios) --
+%% so those cases fail OPEN (boot unclaimed) rather than bricking every
+%% node in a cluster because the broker blipped. We can prove "the name
+%% is taken"; we cannot prove "the name is free" without a reachable
+%% broker. This asymmetry is deliberate and documented.
+%%
+%% VERSION COMPATIBILITY: the wire methods used (connection.start-ok
+%% with PLAIN, tune-ok, connection.open, channel.open, queue.declare
+%% exclusive) are core AMQP 0-9-1 and byte-identical in RabbitMQ
+%% 3.12.x and 4.x. PLAIN is offered by default in both; the tune values
+%% are echoed from the server's own connection.tune, not hard-coded.
+%% Tested live against RabbitMQ 4.0.9 (2026-09); the same frames are
+%% what the amqp_client itself sends against 3.12.
+
+%% The deterministic name queue. Derived ONLY from the node identity
+%% (never a pid/timestamp/per-incarnation value) -- that determinism IS
+%% the mutual exclusion.
+%%
+%% NOTE: node() is `nonode@nohost` while Mod:listen runs (net_kernel
+%% calls set_node/erlang:setnode only AFTER a successful listen --
+%% OTP-expert, verified on 26.2.5/27.3.4.15/28.5.0.4), so the name MUST
+%% be built from listen's own Name/Host arguments; using node() here
+%% would name every claim queue `...-nonode@nohost`.
+-spec claim_queue_name(atom() | binary() | string(), string() | binary()) -> binary().
+claim_queue_name(Name, Host) ->
+    iolist_to_binary(["amqp_dist_name-", claim_node_name(Name, Host)]).
+
+%% The full node name as net_kernel will set it: `name@host`.
+-spec claim_node_name(atom() | binary() | string(), string() | binary()) -> iolist().
+claim_node_name(Name, Host) when is_atom(Name) ->
+    claim_node_name(atom_to_list(Name), Host);
+claim_node_name(Name, Host) when is_binary(Name) ->
+    claim_node_name(binary_to_list(Name), Host);
+claim_node_name(Name, Host) ->
+    %% A `-name foo@bar` boot flag reaches net_kernel already split, but
+    %% tolerate an already-qualified name rather than producing
+    %% `foo@bar@bar`.
+    case string:find(Name, "@") of
+        nomatch -> [Name, "@", host_string(Host)];
+        _ -> [Name]
+    end.
+
+host_string(Host) when is_atom(Host) -> atom_to_list(Host);
+host_string(Host) when is_binary(Host) -> binary_to_list(Host);
+host_string(Host) -> Host.
+
+%% The `connections` env accepts both a bare URI and a {Label, URI}
+%% pair (add_broker/1); the probe only needs the URI.
+uri_of({_Label, Uri}) -> Uri;
+uri_of(Uri) -> Uri.
+
+%% Boot-safe verification of a node name against every configured
+%% broker: `ok` iff the name is FREE, `duplicate` iff some live node
+%% holds it, `{unavailable, Reason}` iff no broker could answer (fail
+%% open). Used by listen/2 (synchronously, so a proven duplicate aborts
+%% the boot before any acceptor starts) and by the acceptor's boot-time
+%% self-check (see verify_name_boot/0).
+%%
+%% UseDns selects how a hostname (non-literal-IP broker host) is
+%% handled. Inside Mod:listen the OS resolver is NOT usable -- measured
+%% on OTP 28.5.0.4: `inet:gethostbyname/1` (and therefore
+%% `gen_tcp:connect("hostname",...)`) blocks forever during kernel
+%% boot, while `inet:parse_address/1` + tuple-IP connect work fine.
+%% So:
+%%   UseDns = false  (listen time): hostnames that need resolution are
+%%                   skipped -> `{unavailable, {dns_unavailable_at_boot,
+%%                   Host}}` -> boot fails OPEN (the post-boot acceptor
+%%                   re-check catches the collision once DNS works).
+%%   UseDns = true   (acceptor boot self-check, after kernel is up):
+%%                   full resolution, so a real duplicate is found and
+%%                   the node halts with the reference message.
+-spec verify_name(atom() | binary(), string() | binary()) ->
+          ok | duplicate | {unavailable, term()}.
+verify_name(Name, Host) ->
+    verify_name(Name, Host, false).
+
+verify_name(Name, Host, UseDns) ->
+    _ = application:load(amqp_dist),
+    %% When Host is undefined the caller is verifying the ALREADY-SET
+    %% runtime node name (the acceptor's post-boot self-check):
+    %% reconstruct the full name from node() so the probe targets the
+    %% exact name this node is running under.
+    {FullName, FullHost} =
+        case Host of
+            undefined -> split_node_name(node());
+            _ -> {Name, Host}
+        end,
+    Queue = claim_queue_name(FullName, FullHost),
+    case parameter(connections) of
+        [] -> {unavailable, no_connections};
+        Uris -> probe_uris(Queue, Uris, UseDns)
+    end.
+
+split_node_name(Node) when is_atom(Node) ->
+    split_node_name(atom_to_list(Node));
+split_node_name(NodeStr) ->
+    case string:split(NodeStr, "@") of
+        [N, H] -> {N, H};
+        [N] -> {N, host_part()}
+    end.
+
+%% Walk the configured brokers in order. The FIRST broker that answers
+%% decides: `free` means the name is available, `taken` is a duplicate.
+%% Unreachable brokers are skipped so a partially-down cluster can
+%% still boot (and a configured-but-down primary falls through to a
+%% reachable secondary).
+probe_uris(_Queue, [], _UseDns) ->
+    {unavailable, no_broker};
+probe_uris(Queue, [Uri | Rest], UseDns) ->
+    case probe_uri(Queue, Uri, UseDns) of
+        free -> ok;
+        taken -> duplicate;
+        {unavailable, Reason} ->
+            case probe_uris(Queue, Rest, UseDns) of
+                {unavailable, _} -> {unavailable, Reason};
+                Other -> Other
+            end
+    end.
+
+probe_uri(Queue, Uri, UseDns) ->
+    case catch amqp_uri:parse(uri_of(Uri)) of
+        {ok, Params} ->
+            case raw_probe(Queue, Params, UseDns) of
+                free -> free;
+                taken -> taken;
+                {unavailable, Reason} -> {unavailable, Reason}
+            end;
+        Other ->
+            {unavailable, {invalid_uri, Other}}
+    end.
+
+%% The post-boot duplicate-name re-claim. Runs in the acceptor's
+%% handle_info('start') (BEFORE start_connections publishes any
+%% discovery heartbeat), for the one T8 corner the listen-time claim
+%% cannot cover: a VM that boots AHEAD of its broker (fail-open at
+%% listen) must take the claim once the broker appears -- and if a
+%% SAME-name VM took it first, this VM must fail the boot. See
+%% handle_info('start').
+%%
+%% C1 safety: hold_name_claim/2 is idempotent per VM (persistent_term
+%% key), so an acceptor self-heal restart re-runs this and is a NO-OP
+%% against this VM's own still-held claim -- it can never 405/halt the
+%% VM during the C1 kill/restart (the old implementation probed on
+%% every acceptor start and self-collided).
+start_name_claim_check() ->
+    spawn(
+      fun() ->
+              Name = atom_to_list(node()),
+              Host = host_part(),
+              try amqp_dist_acceptor:hold_name_claim(Name, Host) of
+                  ok ->
+                      ok;
+                  duplicate ->
+                      %% A same-name VM holds the claim. Nail the
+                      %% reference-carrier behavior: canonical message +
+                      %% exit 1 (fail FAST, LOUD; nothing joined the
+                      %% cluster -- no heartbeat was published yet).
+                      Msg = io_lib:format(
+                              "Protocol 'amqp': the name ~s seems to be in use by another Erlang node~n",
+                              [Name]),
+                      erlang:display_string(stderr, lists:flatten(Msg)),
+                      erlang:halt(1);
+                  {unavailable, _R} ->
+                      ok
+              catch
+                  Class:Reason:_ST ->
+                      ?LOG_WARNING("T8 name re-claim failed (~p:~p); failing open",
+                                   [Class, Reason]),
+                      ok
+              end
+      end),
+    ok.
+
+%% The host part of our own node name (long names: FQDN).
+host_part() ->
+    case inet_db:res_option(domain) of
+        [] -> inet_db:gethostname();
+        Domain -> inet_db:gethostname() ++ "." ++ Domain
+    end.
+
+%% ------------------------------------------------------------------
+%% raw AMQP 0-9-1 client (boot-safe)
+%% ------------------------------------------------------------------
+%%
+%% A minimal synchronous AMQP 0-9-1 connection used purely to probe the
+%% name queue. Connects with gen_tcp (optionally over a configured SSL
+%% TUNNEL -- see below), authenticates with PLAIN using the URI
+%% credentials, echoes the server's tune, opens channel 1, and does the
+%% exclusive declare. Returns free | taken | {unavailable, Reason}.
+%% Every failure path closes the socket; nothing is left behind.
+%%
+%% raw_probe/1 connects to the hard-coded localhost:5672 default (used
+%% during early boot when the `connections` env may be unloaded -- the
+%% same default the acceptor itself uses in init/1). raw_probe/2 takes
+%% an amqp_uri:parse/1 result and uses ITS host/port/vhost/credentials,
+%% so a configured multi-broker deployment probes the right broker(s).
+raw_probe(Queue) ->
+    %% Literal loopback IP (never "localhost"): raw_resolve refuses
+    %% hostnames at boot (DNS would hang kernel boot -- OTP-expert), and
+    %% the broker's amqp_params default host is the string "localhost".
+    %% This mirrors erl_epmd's deliberate `EpmdAddr = {127,0,0,1}`.
+    raw_probe(Queue, {127,0,0,1}, 5672, <<"/">>, <<"guest">>, <<"guest">>, false).
+
+raw_probe(Queue, #amqp_params_network{host = Host, port = Port,
+                                      virtual_host = VHost,
+                                      username = User, password = Pass}, UseDns) ->
+    raw_probe(Queue, Host, Port, VHost, User, Pass, UseDns);
+raw_probe(_Queue, #amqp_params_direct{virtual_host = VHost}, _UseDns) ->
+    %% A "direct" URI (empty host) means the broker runs in this VM --
+    %% there is no TCP endpoint to probe; this carrier never uses direct
+    %% params in practice. Fail open.
+    {unavailable, {direct_params_not_probeable, VHost}};
+raw_probe(_Queue, Other, _UseDns) ->
+    {unavailable, {invalid_params, Other}}.
+
+%% T8: the probe is bounded by a watchdog so no boot can hang, no
+%% matter how pathological the broker or the resolver (measured during
+%% kernel boot on OTP 28.5.0.4: inet:gethostbyname blocks forever
+%% inside Mod:listen -- see verify_name/3 UseDns note). The whole
+%% probe -- connect, handshake, declare -- runs in a throw-away process
+%% with a hard deadline; the caller blocks only up to the deadline,
+%% then fails OPEN.
+raw_probe(Queue, Host, Port, VHost, User, Pass, UseDns) ->
+    Parent = self(),
+    Ref = make_ref(),
+    {Pid, Mon} =
+        spawn_monitor(fun() ->
+                              Parent ! {Ref, raw_probe_impl(Queue, Host, Port,
+                                                            VHost, User, Pass, UseDns)}
+                      end),
+    receive
+        {Ref, Result} ->
+            erlang:demonitor(Mon, [flush]),
+            Result;
+        {'DOWN', Mon, process, Pid, Reason} ->
+            {unavailable, {probe_crashed, Reason}}
+    after parameter(name_claim_timeout_ms) ->
+            erlang:demonitor(Mon, [flush]),
+            exit(Pid, kill),
+            {unavailable, {probe_timeout, parameter(name_claim_timeout_ms)}}
+    end.
+
+raw_probe_impl(Queue, Host, Port, VHost, User, Pass, UseDns) ->
+    try
+        ok = raw_connect(Host, Port, VHost, User, Pass, UseDns),
+        case raw_probe_declare(Queue) of
+            {ok, {50, 11}} -> free;          % queue.declare_ok -> FREE
+            {ok, {channel_close, 405, _T}} -> taken;   % RESOURCE_LOCKED -> TAKEN
+            {ok, {channel_close, Code, Text}} -> {unavailable, {channel_close, Code, Text}};
+            {ok, {conn_close, Code, Text}} -> {unavailable, {conn_close, Code, Text}};
+            {ok, Other} -> {unavailable, {unexpected, Other}};
+            {error, Reason0} -> {unavailable, Reason0}
+        end
+    catch
+        Class:CReason -> {unavailable, {Class, CReason}}
+    after
+        catch raw_close()
+    end.
+
+%% Resolve the broker host to a tuple IP WITHOUT touching the name
+%% server when possible.
+%%
+%% The plain-IP fast path is mandatory at boot: `inet:gethostbyname`
+%% hangs forever when called inside Mod:listen (kernel boot),
+%% regardless of whether the host is a literal "127.0.0.1" or a name --
+%% measured OTP 28.5.0.4, and confirmed in erl_epmd's comment
+%% "EpmdAddr = {127,0,0,1}" -- it deliberately uses a literal IP to
+%% avoid resolving. So:
+%%   * literal IPv4/IPv6 strings -> inet:parse_address (pure, no DNS)
+%%   * already-tuple IP          -> used as-is
+%%   * hostname AND UseDns=false -> {error, {host_requires_dns, Host}}
+%%                                   (caller fails open)
+%%   * hostname AND UseDns=true  -> inet:gethostbyname (post-boot only)
+raw_resolve(Host, _UseDns) when is_tuple(Host) ->
+    {ok, Host};
+raw_resolve("localhost", false) ->
+    %% "localhost" is the host amqp_uri:parse produces for the common
+    %% `amqp://guest:guest@localhost:5672` config, but it is a NAME, not
+    %% a literal IP, and name resolution hangs during kernel boot
+    %% (OTP-expert; erl_epmd deliberately uses EpmdAddr = {127,0,0,1}).
+    %% Map it to loopback without touching the resolver -- the broker on
+    %% localhost IS this host's loopback, and a remote broker cannot be
+    %% configured as "localhost" anyway.
+    {ok, {127, 0, 0, 1}};
+raw_resolve(Host, UseDns) when is_binary(Host) ->
+    raw_resolve(binary_to_list(Host), UseDns);
+raw_resolve(Host, UseDns) when is_atom(Host) ->
+    raw_resolve(atom_to_list(Host), UseDns);
+raw_resolve(Host, UseDns) ->
+    case inet:parse_address(Host) of
+        {ok, IP} -> {ok, IP};
+        {error, _} when UseDns ->
+            %% #hostent{name, aliases, addrtype, length, h_addr_list}
+            %% -- matched as the bare tuple to avoid including inet.hrl.
+            try inet:gethostbyname(Host, inet) of
+                {ok, {hostent, _, _, _, _, [IP | _]}} -> {ok, IP};
+                Other -> {error, Other}
+            catch _:R -> {error, R}
+            end;
+        {error, _} ->
+            {error, {host_requires_dns_at_boot, Host}}
+    end.
+
+raw_connect(Host, Port, VHost, User, Pass, UseDns) when is_boolean(UseDns) ->
+    %% Single connection attempt, bounded: a wedged/half-open broker must
+    %% not hang Mod:listen (there is no supervisor timeout protecting it;
+    %% OTP-expert). The caller imposes an overall deadline too.
+    case raw_resolve(Host, UseDns) of
+        {ok, IP} ->
+            raw_connect_tuple(IP, Port, VHost, User, Pass, echo);
+        {error, Reason} ->
+            {error, {resolve, Reason}}
+    end;
+raw_connect(Host, Port, VHost, User, Pass, Heartbeat) when is_integer(Heartbeat) ->
+    %% T8: the held name-claim connection. Heartbeat is forced (0 -> the
+    %% broker never closes an idle connection; a heartbeat'd idle
+    %% connection would miss heartbeats and the broker would drop it,
+    %% freeing the exclusive claim queue while the VM is alive). Runs
+    %% after boot, so the resolver (UseDns = true) is usable.
+    case raw_resolve(Host, true) of
+        {ok, IP} ->
+            raw_connect_tuple(IP, Port, VHost, User, Pass, Heartbeat);
+        {error, Reason} ->
+            {error, {resolve, Reason}}
+    end.
+
+%% Heartbeat ::= echo (mirror the server's connection.tune value -- the
+%% one-shot probe) | non_neg_integer() (force -- the held name-claim
+%% connection forces 0 so the broker never closes an idle connection;
+%% a heartbeat'd idle connection would miss heartbeats and the broker
+%% would drop it, freeing the exclusive claim queue while the VM is
+%% alive).
+%% Connect on an already-resolved tuple IP (boot-safe), then the union
+%% of raw_connect/5 (probe) + forced heartbeat. raw_connect/6's
+%% is_integer/Heartbeat clause is the broker-probe path (it may
+%% re-resolve with DNS). The claim holder's resolver is resolved
+%% BEFORE spawn (so a DNS-only config fails open at listen rather than
+%% deadlocking the spawn).
+raw_connect_resolved({ok, IP}, Port, VHost, User, Pass, Heartbeat) ->
+    raw_connect_tuple(IP, Port, VHost, User, Pass, Heartbeat);
+raw_connect_resolved({error, Reason}, _Port, _VHost, _User, _Pass, _Heartbeat) ->
+    {error, {resolve, Reason}}.
+
+raw_connect_tuple(IP, Port, VHost, User, Pass, Heartbeat) ->
+    case gen_tcp:connect(IP, Port, [binary, {active, false}], 4000) of
+        {ok, S} ->
+            put(raw_sock, S),
+            ok = gen_tcp:send(S, <<"AMQP", 0, 0, 9, 1>>),
+            {ok, {10, 10}} = raw_expect({10, 10}),          % connection.start
+            %% PLAIN: response = <<0, User, 0, Pass>>
+            ok = raw_send(0, #'connection.start_ok'{
+                                client_properties = [],
+                                mechanism = <<"PLAIN">>,
+                                response = <<0, User/binary, 0, Pass/binary>>,
+                                locale = <<"en_US">>}),
+            {ok, {10, 30, ChannelMax, FrameMax, ServerHeartbeat}} =
+                raw_expect_tune(),                            % connection.tune
+            EchoHeartbeat =
+                case Heartbeat of
+                    echo -> ServerHeartbeat;
+                    _ -> Heartbeat
+                end,
+            ok = raw_send(0, #'connection.tune_ok'{
+                                channel_max = ChannelMax,
+                                frame_max = FrameMax,
+                                heartbeat = EchoHeartbeat}),
+            ok = raw_send(0, #'connection.open'{
+                                virtual_host = VHost,
+                                capabilities = <<>>, insist = false}),
+            {ok, {10, 41}} = raw_expect({10, 41}),          % connection.open_ok
+            ok = raw_send(1, #'channel.open'{out_of_band = <<>>}),
+            {ok, {20, 11}} = raw_expect({20, 11}),          % channel.open_ok
+            ok;
+        {error, Reason} ->
+            {error, {connect, Reason}}
+    end.
+
+raw_probe_declare(Queue) ->
+    ok = raw_send(1, #'queue.declare'{ticket = 0, queue = Queue,
+                                      passive = false, durable = false,
+                                      exclusive = true, auto_delete = true,
+                                      nowait = false, arguments = []}),
+    raw_recv().
+
+%% We accumulate the socket in the process dictionary so every code path
+%% shares it (raw_probe/5 runs in a spawned process in the listen path).
+raw_close() ->
+    case erase(raw_sock) of
+        undefined -> ok;
+        S -> catch gen_tcp:close(S), ok
+    end.
+
+raw_send(Ch, Record) ->
+    Socket = get(raw_sock),
+    Payload = rabbit_binary_generator:build_simple_method_frame(
+                Ch, Record, rabbit_framing_amqp_0_9_1),
+    case gen_tcp:send(Socket, Payload) of
+        ok -> ok;
+        {error, Reason} -> erlang:error({raw_send_failed, Reason})
+    end.
+
+raw_expect({Class, Method}) ->
+    case raw_recv() of
+        {ok, {Class, Method}} -> {ok, {Class, Method}};
+        {ok, {channel_close, Code, Text}} -> {ok, {channel_close, Code, Text}};
+        {ok, {conn_close, Code, Text}} -> {ok, {conn_close, Code, Text}};
+        {ok, Other} -> {error, {unexpected, Other}};
+        {error, _} = E -> E
+    end.
+
+raw_expect_tune() ->
+    case raw_recv() of
+        {ok, {10, 30, ChannelMax, FrameMax, Heartbeat}} ->
+            {ok, {10, 30, ChannelMax, FrameMax, Heartbeat}};
+        {ok, {channel_close, Code, Text}} -> {ok, {channel_close, Code, Text}};
+        {ok, {conn_close, Code, Text}} -> {ok, {conn_close, Code, Text}};
+        {ok, Other} -> {error, {unexpected, Other}};
+        {error, _} = E -> E
+    end.
+
+%% Decode one AMQP method frame: {ok, {Class, Method, Fields...}} or
+%% {ok, {channel_close, Code, Text}} / {ok, {conn_close, Code, Text}}
+%% or {error, Reason}.
+raw_recv() ->
+    Socket = get(raw_sock),
+    case raw_recv_exact(Socket, 7) of
+        {ok, <<Type:8, _Ch:16, Len:32>>} when Type =:= 1 ->
+            %% Skip the frame-end octet (always 0xCE): the payload is
+            %% exactly Len bytes, then a 1-byte frame terminator.
+            case raw_recv_exact(Socket, Len) of
+                {ok, MethodBin} ->
+                    _ = raw_recv_exact(Socket, 1),   % frame-end octet 0xCE
+                    case MethodBin of
+                        <<Class:16, Method:16, Rest/binary>> ->
+                            raw_decode({Class, Method, Rest});
+                        _Other -> {error, short_frame}
+                    end;
+                {error, _} = E -> E
+            end;
+        {ok, <<Type:8, _Ch:16, _Len:32>>} ->
+            {error, {unexpected_frame_type, Type}};
+        E -> E
+    end.
+
+raw_decode({10, 10, _}) -> {ok, {10, 10}};
+raw_decode({10, 30, <<ChMax:16, FrMax:32, Hb:16>>}) ->
+    {ok, {10, 30, ChMax, FrMax, Hb}};
+raw_decode({10, 41, _}) -> {ok, {10, 41}};
+raw_decode({20, 11, _}) -> {ok, {20, 11}};
+raw_decode({50, 11, Rest}) when byte_size(Rest) >= 9 -> {ok, {50, 11}};  % queue.declare_ok
+raw_decode({20, 40, <<Code:16, TLen:8, Text:TLen/binary, _/binary>>}) ->
+    {ok, {channel_close, Code, Text}};
+raw_decode({10, 50, <<Code:16, TLen:8, Text:TLen/binary, _/binary>>}) ->
+    {ok, {conn_close, Code, Text}};
+raw_decode({Class, Method, _Rest}) ->
+    {ok, {Class, Method}}.
+
+raw_recv_exact(_S, 0) -> {ok, <<>>};
+raw_recv_exact(S, N) ->
+    case gen_tcp:recv(S, N, 4000) of
+        {ok, Bin} -> {ok, Bin};
+        {error, _} = E -> E
+    end.
+
+%% ====================================================================
+%% T8: the VM-lifetime name claim (held, not probed)
+%% ====================================================================
+%%
+%% do_listen/2 (amqp_dist.erl) calls hold_name_claim/2 after the
+%% one-shot probe reports the name FREE. The claim is what actually
+%% stops a same-name second VM: a dedicated holder PROCESS owns a raw
+%% AMQP connection and keeps the deterministic exclusive queue
+%% (`amqp_dist_name-<name>@<host>`) declared for the VM's lifetime.
+%%
+%% WHY A DEDICATED HOLDER PROCESS (and not the acceptor / its broker
+%% connections):
+%%   * C1/acceptor self-heal. The acceptor is routinely killed and
+%%     restarted (exit(Pid, kill)); its amqp_client broker connections
+%%     are NOT killed with it (they live under amqp_sup, decoupled) and
+%%     would keep holding a claim declared on them, so a restarted
+%%     acceptor's own redeclare would 405 and halt the VM. A claim held
+%%     by a process LINKED to the acceptor dies with the acceptor --
+%%     but then a C1 acceptor kill would silently release the name even
+%%     though the VM (and its real discovery queue) is still alive, and
+%%     until the restart's claim is re-taken a second same-name VM
+%%     could sneak in. The name must survive acceptor restarts: it
+%%     belongs to the VM, not to the acceptor. So the holder is linked
+%%     to NOTHING that dies; it lives for the whole VM and is torn down
+%%     by amqp_dist:close/1 (net_kernel shutdown) via
+%%     release_name_claim/0.
+%%   * The holder is a *plain process* owning its own gen_tcp socket.
+%%     When the VM dies (any reason, including an untrappable kill), the
+%%     holder process dies, the OS closes the socket, the broker sees
+%%     the TCP close and deletes the exclusive queue -> the name frees
+%%     itself. No cleanup code runs on the crash path; exactly epmd's
+%%     auto-release semantics.
+%%
+%% The holder is idempotent per VM: persistent_term maps
+%% {amqp_dist_acceptor, name_claim} -> the holder pid, so a same-name
+%% re-listen (or an acceptor restart calling hold_name_claim again)
+%% recognizes its own existing claim and succeeds (see
+%% release_name_claim/0 + handle_info('start')). The name is free only
+%% when the holder dies or the socket is explicitly closed.
+%%
+%% The claim connection forces heartbeat=0 (tune_ok), so an idle broker
+%% connection is never server-closed for missing heartbeats (which
+%% would free the claim while the VM is alive). This is the one place a
+%% *held* raw connection differs from the one-shot probe.
+-spec hold_name_claim(atom() | binary() | string(), string() | binary()) ->
+          ok | duplicate | {error, term()} | {unavailable, term()}.
+hold_name_claim(Name, Host) ->
+    %% Already held by THIS VM (or a prior incarnation of it): the name
+    %% is ours, there is nothing to do.
+    case persistent_term:get(?NAME_CLAIM_KEY, undefined) of
+        Pid when is_pid(Pid) ->
+            case is_process_alive(Pid) of
+                true  -> ok;
+                false ->
+                    persistent_term:erase(?NAME_CLAIM_KEY),
+                    hold_name_claim(Name, Host)
+            end;
+        _ ->
+            Queue = claim_queue_name(Name, Host),
+            case claim_uris(Queue, configured_brokers()) of
+                {ok, HolderPid} ->
+                    persistent_term:put(?NAME_CLAIM_KEY, HolderPid),
+                    ok;
+                duplicate ->
+                    duplicate;
+                {unavailable, Reason} ->
+                    {unavailable, Reason};
+                {error, Reason} ->
+                    {error, Reason}
+            end
+    end.
+
+%% The configured brokers; when the `connections` env is not loaded yet
+%% (early boot) fall back to the loopback default the acceptor itself
+%% uses (raw_probe/1's literal IP -- never "localhost" at boot: DNS is
+%% unusable inside listen).
+configured_brokers() ->
+    _ = application:load(amqp_dist),
+    case parameter(connections) of
+        [] -> [default_broker_uri()];
+        Uris -> Uris
+    end.
+
+default_broker_uri() ->
+    "amqp://guest:guest@127.0.0.1:5672".
+
+%% Walk the configured brokers in order; the first that answers decides.
+%% A 405 => duplicate (another live VM owns it). Unreachable => try the
+%% next; all unreachable => {unavailable, _} (fail OPEN at listen: this
+%% carrier boots ahead of its broker; the acceptor reconnect loop +
+%% claim-on-start retries the claim once the broker appears).
+claim_uris(_Queue, []) ->
+    {unavailable, no_broker};
+claim_uris(Queue, [Uri | Rest]) ->
+    case catch claim_uri(Queue, Uri) of
+        {ok, HolderPid} -> {ok, HolderPid};
+        duplicate -> duplicate;
+        {unavailable, Reason} ->
+            case claim_uris(Queue, Rest) of
+                {unavailable, _} -> {unavailable, Reason};
+                Other -> Other
+            end;
+        {'EXIT', Reason} ->
+            {unavailable, {claim_exit, Reason}}
+    end.
+
+claim_uri(Queue, Uri) ->
+    case catch amqp_uri:parse(uri_of(Uri)) of
+        {ok, Params} ->
+            claim_params(Queue, Params);
+        _ ->
+            {unavailable, {invalid_uri, Uri}}
+    end.
+
+claim_params(Queue, #amqp_params_network{host = Host, port = Port,
+                                         virtual_host = VHost,
+                                         username = User, password = Pass}) ->
+    spawn_claim_holder(Queue, Host, Port, VHost, User, Pass);
+claim_params(_Queue, _Other) ->
+    {unavailable, {invalid_params, _Other}}.
+
+%% Spawn the holder: a plain process that opens the raw connection with
+%% heartbeat=0, declares the exclusive queue, reports back, and then
+%% HOLDS the socket (blocking on recv) until it dies. The broker
+%% auto-deletes the queue when the socket closes.
+%%
+%% IMPORTANT: the claim is taken during Mod:listen (kernel boot), so
+%% the holder MUST use the boot-safe resolver (UseDns=false -- literal
+%% IP or "localhost"->loopback). The probe's raw_resolve calls
+%% raw_resolve/2 with UseDns=false for exactly this reason; using
+%% UseDns=true here would deadlock the boot on inet_gethost_native's
+%% supervisor circular wait (OTP-expert, verified). A configured broker
+%% hostname that needs DNS at this point simply cannot be claimed at
+%% listen time -- the fail-open path (no claim) applies, and the
+%% acceptor's post-boot re-claim (handle_info('start'), after DNS is
+%% usable) takes the claim then.
+spawn_claim_holder(Queue, Host, Port, VHost, User, Pass) ->
+    Parent = self(),
+    Ref = make_ref(),
+    Resolved = raw_resolve(Host, false),
+    Holder =
+        spawn(fun() ->
+                  Result =
+                      try
+                          ok = raw_connect_resolved(Resolved, Port, VHost, User, Pass, 0),
+                          case raw_probe_declare(Queue) of
+                              {ok, {50, 11}} -> held;
+                              {ok, {channel_close, 405, _T}} -> taken;
+                              {ok, {channel_close, Code, Text}} -> {unavailable, {channel_close, Code, Text}};
+                              {ok, {conn_close, Code, Text}} ->
+                                  {unavailable, {conn_close, Code, Text}};
+                              {ok, Other} -> {unavailable, {unexpected, Other}};
+                              {error, Reason} -> {unavailable, Reason}
+                          end
+                      catch
+                          Class:CReason -> {unavailable, {Class, CReason}}
+                      end,
+                  case Result of
+                      held ->
+                          Parent ! {Ref, {ok, self()}},
+                          %% HOLD: block until the socket closes (VM
+                          %% death / release). No exit trapping: the
+                          %% process dies with the VM, which closes the
+                          %% socket and frees the queue.
+                          raw_hold();
+                      _ ->
+                          %% Not ours: close the socket so the probe
+                          %% connection does not linger, then report.
+                          catch raw_close(),
+                          Parent ! {Ref, Result}
+                  end
+              end),
+    receive
+        {Ref, Result} ->
+            case Result of
+                {ok, _} -> {ok, Holder};
+                duplicate -> duplicate;
+                taken -> duplicate;
+                {unavailable, _} = U -> U;
+                {error, _} = E -> E;
+                Other -> {unavailable, {unexpected_claim, Other}}
+            end
+    after parameter(name_claim_timeout_ms) ->
+            catch exit(Holder, kill),
+            {unavailable, {claim_timeout, parameter(name_claim_timeout_ms)}}
+    end.
+
+%% The holder's tail: block forever on the socket it owns. gen_tcp:recv
+%% with timeout 0 returns immediately for no data; use a long timeout so
+%% the holder stays alive (the socket is the claim; recv with a bounded
+%% timeout keeps the process alive and checking for socket errors /
+%% closure without burning CPU).
+raw_hold() ->
+    Socket = get(raw_sock),
+    case gen_tcp:recv(Socket, 0, 3600000) of
+        {ok, _} ->
+            %% Data (shouldn't happen on a claim-only connection) -- keep
+            %% holding.
+            raw_hold();
+        {error, _} ->
+            %% Socket closed (VM death or release): nothing to do; the
+            %% broker will auto-delete the queue.
+            ok
+    end.
+
+%% Release the VM-lifetime claim: close the holder's socket (the broker
+%% deletes the exclusive queue). Used by amqp_dist:close/1 at
+%% net_kernel shutdown. Idempotent.
+-spec release_name_claim() -> ok.
+release_name_claim() ->
+    case persistent_term:get(?NAME_CLAIM_KEY, undefined) of
+        Pid when is_pid(Pid) ->
+            persistent_term:erase(?NAME_CLAIM_KEY),
+            catch exit(Pid, shutdown),
+            ok;
+        _ ->
+            ok
     end.
 
 start_amqp(#{uri := Uri
@@ -987,6 +1776,15 @@ default_value(heartbeat_timeout_ms) -> 60000;
 default_value(heartbeat_period_ms) -> 45000;
 default_value(pause_before_reconnect_ms) -> 15000;
 default_value(server_call_timeout_ms) -> 750;
+%% T8: hard deadline for the boot-time node-name claim (a broker
+%% round-trip inside Mod:listen). Nothing in net_kernel/supervisor
+%% bounds Mod:listen, so this is the only guard against a wedged broker
+%% blocking the `kernel` application start; it must stay well under any
+%% external boot supervision (systemd TimeoutStartSec, k8s probes,
+%% heart). Generous enough for a TCP+AMQP handshake on a loaded broker,
+%% short enough that an unreachable broker only delays boot briefly
+%% (then fails OPEN -- see claim_name/2).
+default_value(name_claim_timeout_ms) -> 5000;
 default_value(log_publishing_ping_to_label) -> false;
 default_value(min_uptime_on_reconnect_sec) -> 20;
 default_value(max_uptime_on_reconnect_sec) -> 120;

@@ -2026,7 +2026,7 @@ Harness notes:
 | T5   | —          | ✅ CT (controller/tick/input spawn opts) | `test/amqp_dist_SUITE.erl` |
 | T6   | ✅ no-acceptor / unknown-node fast path | ✅ CT (`is_up`/`select` for peer + unknown nodes) | `test/amqp_dist_eunit_tests.erl` |
 | T7   | ✅ complete (pure EUnit) | n/a | `test/amqp_dist_eunit_tests.erl` |
-| T8   | —          | ⏳ planned — CT `t8_dup_name` (same name on one host: first boots, second fails to boot with "name seems to be in use") | `test/amqp_dist_SUITE.erl` |
+| T8   | ✅ listen-time raw-probe + VM-lifetime claim holder | ✅ CT `t8_dup_name` (same name on one host: first boots+holds, second aborts at boot with "name seems to be in use", name frees on first death) | `test/amqp_dist_SUITE.erl`, `src/amqp_dist_acceptor.erl`, `src/amqp_dist.erl` |
 
 `t1_cross_version` was verified green from **both** the OTP 26.2.5 and the OTP
 28.5.0.4 runners (full suite 10/10 on each), and pins the OTP-expert facts above:
@@ -2191,8 +2191,33 @@ Guards `encode/1`/`decode/1` for the working iolist send path (the data side of 
 
 ### T8. Duplicate node name on the same host (same-name nodes refuse the second boot)
 
-Status: ⏳ **planned** — new CT case `t8_dup_name` in `test/amqp_dist_SUITE.erl`
-(no code change expected; pins the reference-carrier parity behavior below).
+Status: ✅ **done** — CT `t8_dup_name` in `test/amqp_dist_SUITE.erl`, green on
+OTP 26/27/28 + RabbitMQ 4.0.9. The second same-name boot now aborts at listen
+with net_kernel's canonical message
+`Protocol 'amqp': the name foo@host seems to be in use by another Erlang node`
+(exit 1), exactly like the `inet_tcp` reference carrier.
+
+Implementing notes (beyond the original plan):
+- The listen-time collision cannot be detected from the per-boot acceptor queue
+  (that only 405s *after* the acceptor starts, i.e. after the boot already
+  succeeded). Instead, `amqp_dist:listen/1,2` runs a **boot-safe raw AMQP 0-9-1
+  probe** (`raw_probe`, no OTP apps — `application:ensure_all_started` deadlocks
+  inside `Mod:listen`, and DNS via `inet_gethost_native` deadlocks `net_sup`;
+  OTP-expert, verified) declaring the deterministic exclusive queue
+  `amqp_dist_name-<name>@<host>`; a 405 `RESOURCE_LOCKED` → `{error,
+  duplicate_name}` → net_kernel abort.
+- The name is then **held** for the VM's lifetime by a dedicated raw-socket holder
+  process (`hold_name_claim/2`, `persistent_term`-keyed, idempotent) so that (a)
+  a C1 acceptor self-heal can never self-collide, and (b) an abrupt VM death
+  releases the name via the OS TCP close (epmd parity). The held connection forces
+  heartbeat=0 so the broker never closes an idle claim.
+- Unreachable/refusing broker fails OPEN (boot unclaimed; the reconnect loop
+  re-claims once the broker appears) — the carrier deliberately boots ahead of its
+  broker.
+- `t8_dup_name` harness: the first node writes its result then holds; the suite
+  detects the second boot's refusal as *process death with no result file* + the
+  canonical log line; the name is proven free after the first node's death by a
+  fresh same-name boot.
 
 - Start two amqp_dist nodes with the **same** `-name foo@host` on the same machine:
   - the **first** node boots normally (acceptor listens, heartbeat declared, node alive —

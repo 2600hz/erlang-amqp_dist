@@ -563,8 +563,7 @@ handle_info({#'basic.deliver'{delivery_tag = Tag}
             decode_fail(data_frame, State);
         badarg ->
             decode_fail(data_frame, State)
-    end,
-    {noreply, State};
+    end;
 
 handle_info({'DOWN', ControllerRef, process, Controller, _Info}
            ,#{controller := Controller, controller_ref := ControllerRef} = State) ->

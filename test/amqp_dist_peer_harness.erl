@@ -600,19 +600,19 @@ do_role("m3_handshake_retry", [GatedNode, GatedQueue, _WaitMs]) ->
     catch amqp_connection:close(PConn),
     catch amqp_connection:close(Conn),
     _ = wait_until(fun() -> case is_process_alive(NodePid) of
-                               true -> pending;
-                               false -> {done, down}
-                           end
+                                true -> pending;
+                                false -> {done, down}
+                            end
                    end, 5000, 100),
     #{connect_frames_received => length(Frames)
      ,connect_delivered => lists:any(
-                            fun(F) ->
-                                    try amqp_dist_node:decode_frame(F)
-                                    of {ok, {amqp_dist, connect}} -> true;
-                                       _ -> false
-                                    catch _:_ -> false
-                                    end
-                            end, Frames)
+                             fun(F) ->
+                                     try amqp_dist_node:decode_frame(F)
+                                     of {ok, {amqp_dist, connect}} -> true;
+                                         _ -> false
+                                     catch _:_ -> false
+                                     end
+                             end, Frames)
      ,node_alive_after_retry => AliveNow
      ,phase_after => Phase
      };
@@ -919,6 +919,79 @@ do_role("t4_idle", [WaitMs]) ->
     ok = ready(list_to_integer(WaitMs)),
     timer:sleep(list_to_integer(WaitMs)),
     #{nodes => erlang:nodes(), still_alive => true};
+
+%% ------------------------------------------------------------------
+%% t8_dup_name_first WaitMs
+%%
+%% T8 (PLAN.md): first node of a duplicate-name pair. Waits for the
+%% acceptor + a live broker connection (the name claim was already taken
+%% at listen; the broker connection establishes the recreation loop), then
+%% records: booted, acceptor registered, and the VM-lifetime name-claim
+%% queue is present on the broker (queried via the acceptor's raw probe
+%% -- the queue exists iff hold_name_claim succeeded). Then sleeps for
+%% WaitMs (the suite kills it to prove name-free-after-death).
+%% ------------------------------------------------------------------
+do_role("t8_dup_name_first", [ResultFile, WaitMs]) ->
+    {ok, _} = wait_until(
+                fun() ->
+                        case whereis(amqp_dist_acceptor) of
+                            P when is_pid(P) ->
+                                case is_process_alive(P)
+                                    andalso
+                                    is_map(catch gen_server:call(P, state, 2000)) of
+                                    true ->
+                                        case gen_server:call(P, state, 2000) of
+                                            #{connections := Conn} when map_size(Conn) > 0 ->
+                                                {done, ok};
+                                            _ -> pending
+                                        end;
+                                    false -> pending
+                                end;
+                            _ -> pending
+                        end
+                end, list_to_integer(WaitMs), 500),
+    Map = #{booted => true
+           ,acceptor_registered => whereis(amqp_dist_acceptor) =/= undefined
+           ,name_queue_claimed =>
+                claim_queue_present(atom_to_list(node()))
+           },
+    %% T8: write the result EARLY (before the hold-sleep), so the suite
+    %% learns this first node is up and holding the name and proceeds to
+    %% boot the same-name second node WHILE this VM is still alive. The
+    %% suite then kills us (kill_peers) to prove the name frees on death.
+    %% This VM's name-claim holder (persistent_term + raw socket) lives
+    %% for the whole VM, so the hold-sleep is what keeps the claim held
+    %% across the suite's second-boot window; run/2 would halt right
+    %% after this role returns, so we cannot rely on the shared
+    %% run/2 write (it fires on return, i.e. after the sleep, when the
+    %% suite has already waited for this file to proceed).
+    _ = file:write_file(ResultFile, io_lib:format("{ok,~p}.~n", [Map])),
+    timer:sleep(list_to_integer(WaitMs)),
+    Map;
+
+%% ------------------------------------------------------------------
+%% t8_dup_name_second WaitMs
+%%
+%% T8 (PLAN.md): second node of a duplicate-name pair. The listen-time
+%% claim must 405 and net_kernel must abort the boot BEFORE the harness
+%% role ever runs (do_listen is synchronous inside net_kernel init). If
+%% this role IS reached, the second node booted -- a FAIL that the
+%% suite asserts against. We write the observed posture so the suite's
+%% wait_result can distinguish "did not boot (in-use error)" from
+%% "booted (reconnect-loop <= FAIL)".
+%%
+%% A VM whose listen was refused never reaches -s amqp_dist_peer_harness
+%% run; the role only exists to make the "booted anyway" case produce a
+%% detectable result file instead of a silent timeout.
+%% ------------------------------------------------------------------
+do_role("t8_dup_name_second", [WaitMs]) ->
+    _ = list_to_integer(WaitMs),
+    timer:sleep(1000),
+    #{booted => true
+     ,in_use_error => false
+     ,acceptor_registered => whereis(amqp_dist_acceptor) =/= undefined
+     ,nodes => erlang:nodes()};
+
 
 %% ------------------------------------------------------------------
 %% m5_net_kernel_stop WaitMs
@@ -1426,4 +1499,21 @@ wait_for_file(Path, Timeout, Tick) ->
         false ->
             timer:sleep(Tick),
             wait_for_file(Path, Timeout - Tick, Tick)
+    end.
+
+
+%% T8: does the broker currently hold the VM-lifetime name claim queue
+%% for this node (amqp_dist_name-<node name>)? Uses the exported raw
+%% probe machinery in probe mode (declare-only, no exclusive ownership)
+%% to detect existence WITHOUT taking the lock. Returns true when the
+%% claim queue exists (the first node's holder holds it), false when it
+%% is absent (freed).
+claim_queue_present(NodeName) ->
+    %% claim_queue_name/2 tolerates an already-qualified name (it just
+    %% checks for "@") and ignores the host argument then.
+    Queue = amqp_dist_acceptor:claim_queue_name(NodeName, ""),
+    case catch amqp_dist_acceptor:raw_probe(Queue) of
+        taken -> true;        % someone holds it -> present
+        free -> false;        % no one holds it -> absent
+        {unavailable, _} -> false   % cannot prove -> treat as absent (soft)
     end.

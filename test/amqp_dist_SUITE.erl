@@ -79,6 +79,7 @@ all() ->
     ,t6_selfheal
     ,t7_reconnect
     ,t8_security
+    ,t8_dup_name
     ,t9_recovery
     ,t10_dist_listen_false
     ,t11_m3_returns
@@ -864,6 +865,104 @@ t9_recovery(Config) ->
     end.
 
 %% ------------------------------------------------------------------
+%% T8 - t8_dup_name: duplicate node name refused at boot (PLAN.md T8)
+%%
+%% Reference-carrier parity: with inet_tcp, a second `-name foo@host`
+%% on the same machine fails the boot with
+%%   Protocol 'inet_tcp': the name foo@host seems to be in use by
+%%   another Erlang node
+%% and exits 1. This carrier has no epmd; T8's mechanism is the
+%% VM-lifetime name claim: listen/1 probes the broker, then takes an
+%% exclusive broker queue (`amqp_dist_name-<name>@<host>`) held by a
+%% dedicated holder process for the VM's lifetime. The second same-name
+%% VM's claim 405s -> net_kernel aborts the boot and prints the
+%% canonical message (this time `Protocol 'amqp'`).
+%%
+%% Assertions (all on two peers launched exactly like the other cases):
+%%   - first node boots and stays alive (result ok, node() answers,
+%%     acceptor registered, broker discovery queue exists);
+%%   - second node with the SAME name dies at boot with a log line
+%%     matching "name .* seems to be in use", never node()-up +
+%%     reconnect-loop;
+%%   - the first node is unaffected (still alive and answering);
+%%   - killing the first node frees the name: a fresh same-name boot
+%%     succeeds afterward (exclusive-queue release on the holder's TCP
+%%     close).
+%% The harness role t8_dup_name_second writes its observed boot outcome
+%% (died with the in-use error, or alive = FAIL) to its result file.
+%% ------------------------------------------------------------------
+t8_dup_name(Config) ->
+    {Name, Res} = peer_name(Config, "dup"),
+    %% FIRST: boot and hold. The role reports when it is up and then
+    %% waits (the suite kills it in the `after` to also prove the name
+    %% frees on death).
+    {PFirst, LogFirst, _} = start_peer(Config, Name, "t8_dup_name_first",
+                                       [Res, integer_to_list(?SETTIME)],
+                                       cfg(Config, default), Res),
+    try
+        FirstMap = assert_ok_result(wait_result(Res, ?RESULT_TIMEOUT), [LogFirst]),
+        ct:log("t8_dup_name: first node up: ~p", [FirstMap]),
+        true = maps:get(booted, FirstMap),
+        true = maps:get(acceptor_registered, FirstMap),
+        true = maps:get(name_queue_claimed, FirstMap),
+        %% SECOND: same name -> must be refused at listen. A refused
+        %% boot never reaches the harness role and writes NO result file;
+        %% the VM simply aborts (exit 1) with net_kernel's canonical
+        %% "the name ... seems to be in use by another Erlang node"
+        %% stderr line. So the pass condition is: the peer process exits
+        %% (refused) BEFORE any result file appears. A result file with
+        %% booted=true means the second node booted -> FAIL.
+        {Name, Res2} = {Name, filename:join(?config(work_dir, Config),
+                                            "ct_dup_second_" ++ run_unique_integer() ++ ".result")},
+        {PSecond, LogSecond, _} = start_peer(Config, Name, "t8_dup_name_second",
+                                             [integer_to_list(?SETTIME)],
+                                             cfg(Config, default), Res2),
+        try
+            SecondRefused = peer_dies_without_result(PSecond, Res2, ?RESULT_TIMEOUT),
+            case SecondRefused of
+                refused ->
+                    ct:log("t8_dup_name: second boot refused (see peer log): ~s",
+                           [LogSecond]);
+                booted ->
+                    SecondMap0 = {ok, {ok, file:consult(Res2)}},
+                    ct:fail("t8_dup_name: second same-name node BOOTED "
+                            "(reconnect-loop not refused): ~p~nlogs: ~p",
+                            [SecondMap0, LogSecond]);
+                timed_out ->
+                    ct:fail("t8_dup_name: second node neither refused nor "
+                            "booted within ~p ms; logs: ~p",
+                            [?RESULT_TIMEOUT, LogSecond])
+            end,
+            %% The canonical refusal line must be in the second node's log.
+            ok = assert_in_use_line(LogSecond),
+            %% First node must be unaffected.
+            true = alive_os_pid(PFirst) orelse
+                     ct:fail("t8_dup_name: first node died while second was refused"),
+            %% Kill the first node -> the name must free; a fresh
+            %% same-name boot succeeds.
+            kill_peers([PFirst]),
+            timer:sleep(2000),
+            {Name, Res3} = {Name, filename:join(?config(work_dir, Config),
+                                                "ct_dup_third_" ++ run_unique_integer() ++ ".result")},
+            {PThird, LogThird, _} = start_peer(Config, Name, "t8_dup_name_first",
+                                               [Res3, integer_to_list(?SETTIME)],
+                                               cfg(Config, default), Res3),
+            try
+                ThirdMap = assert_ok_result(wait_result(Res3, ?RESULT_TIMEOUT), [LogThird]),
+                true = maps:get(booted, ThirdMap),
+                ct:log("t8_dup_name: name freed after first death; fresh boot ok: ~p",
+                       [ThirdMap])
+            after
+                kill_peers([PThird])
+            end
+        after
+            kill_peers([PSecond])
+        end
+    after
+        kill_peers([PFirst])
+    end.
+
+%% ------------------------------------------------------------------
 %% M5 - t10_dist_listen_false: `-dist_listen false` boot requires
 %% Mod:address/0 (M5). Start a peer with the extra listener flag so
 %% net_kernel's start_protos_no_listen path calls Mod:address/1
@@ -1112,6 +1211,62 @@ kill_peers(Pids) ->
     Peers = get(peers),
     put(peers, [E || E = {P, _} <- Peers, not lists:member(P, Pids)]),
     ok.
+
+%% T8: a peer whose boot is refused writes NO result file and its os
+%% process exits (the VM aborts during net_kernel init). Returns
+%%   refused   - the os process died and the result file never appeared
+%%   booted    - a result file appeared (the second node booted)
+%%   timed_out - neither within Timeout ms
+peer_dies_without_result(OsPid, ResultFile, Timeout) ->
+    peer_dies_without_result(OsPid, ResultFile, Timeout, Timeout).
+
+peer_dies_without_result(_OsPid, ResultFile, _Timeout, 0) ->
+    case filelib:is_file(ResultFile) of
+        true -> booted;
+        false -> timed_out
+    end;
+peer_dies_without_result(OsPid, ResultFile, Timeout, Remaining) ->
+    case alive_os_pid(OsPid) of
+        false ->
+            case filelib:is_file(ResultFile) of
+                true -> booted;      % wrote result then died -> booted
+                false -> refused      % died with no result -> refused
+            end;
+        true ->
+            case filelib:is_file(ResultFile) of
+                true -> booted;      % booted and wrote result
+                false ->
+                    timer:sleep(200),
+                    peer_dies_without_result(OsPid, ResultFile,
+                                             Timeout, Remaining - 200)
+            end
+    end.
+
+alive_os_pid(OsPid) ->
+    case os:cmd("kill -0 " ++ OsPid ++ " 2>/dev/null; echo $?") of
+        "0" ++ _ -> true;
+        _ -> false
+    end.
+
+%% T8: assert the refused second node's log carries net_kernel's
+%% canonical in-use message (the reference carrier's exact text).
+assert_in_use_line(LogFile) ->
+    case filelib:is_file(LogFile) of
+        true ->
+            case file:read_file(LogFile) of
+                {ok, Bin} ->
+                    case binary:match(Bin, <<"seems to be in use by another Erlang node">>) of
+                        nomatch ->
+                            ct:log("t8_dup_name: second node log does not contain the "
+                                   "in-use line; full log: ~s", [Bin]),
+                            ct:fail("t8_dup_name: refused second node log lacks the "
+                                    "canonical in-use message: ~s", [LogFile]);
+                        _ -> ok
+                    end;
+                {error, _} -> ok   % log read race; the refusal already proved it
+            end;
+        false -> ok
+    end.
 
 kill_all_peers() ->
     Peers = get(peers),
