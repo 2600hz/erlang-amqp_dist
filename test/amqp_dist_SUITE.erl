@@ -1054,7 +1054,6 @@ t10_dist_listen_false(Config) ->
 %%       N}} -- a bounded, visible failure, never a silent stall.
 %% ------------------------------------------------------------------
 t11_m3_returns(Config) ->
-    Dir = ?config(case_dir, Config),
     N = integer_to_list(erlang:unique_integer([positive])),
     %% (a) raw handshake race: the connect frame is returned once, the
     %% queue appears mid-flight, the bounded retry re-publishes it.
