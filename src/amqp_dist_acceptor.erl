@@ -1776,6 +1776,14 @@ default_value(heartbeat_timeout_ms) -> 60000;
 default_value(heartbeat_period_ms) -> 45000;
 default_value(pause_before_reconnect_ms) -> 15000;
 default_value(server_call_timeout_ms) -> 750;
+%% send_mode: the f_send dispatch mode. async = gen_server:cast (fire-and-
+%% forget; the default -- low latency, no per-frame back pressure), sync =
+%% gen_server:call (blocking, per-frame back pressure; see amqp_dist:
+%% set_send_mode/1 for runtime switching). Seeded into a persistent_term
+%% at acceptor start (amqp_dist:init_send_mode/1) so the hot send path
+%% stays a single persistent_term read; the .app.src literal must agree
+%% (m7 EUnit asserts it).
+default_value(send_mode) -> async;
 %% T8: hard deadline for the boot-time node-name claim (a broker
 %% round-trip inside Mod:listen). Nothing in net_kernel/supervisor
 %% bounds Mod:listen, so this is the only guard against a wedged broker

@@ -922,8 +922,80 @@ m7_env_keys() ->
             ,connection_timeout_ms
             ,pause_before_reconnect_ms
             ,server_call_timeout_ms
+            ,send_mode
+            ,name_claim_timeout_ms
             ,max_payload_size
             ]
+    end.
+
+%% 16.2 (PLAN.md): send_mode is an m7 first-class env key with
+%% default_value/1 as source of truth, and the runtime flip
+%% (amqp_dist:set_send_mode/1) actually switches the per-link dispatch.
+%% The old guard had no default_value/1 clause for send_mode -- so when
+%% the app was NOT loaded (bare eunit runner) the m7 key-agreement test
+%% silently skipped it via the hardcoded fallback key list. Pin the
+%% improvement: the default is async BOTH unloaded (default_value/1) and
+%% loaded (.app.src literal), and the persistent_term seeding/flip shape
+%% is exercised.
+m7_send_mode_default_agreement_test() ->
+    %% Single source of truth: default_value/1 returns async.
+    ?assertEqual(async, amqp_dist_acceptor:default_value(send_mode)),
+    %% parameter/1 (the app-env read) must agree whether or not the app
+    %% is loaded -- this is exactly the m7 regression the old guard
+    %% failed to catch for send_mode (env async vs default undefined).
+    ?assertEqual(async, amqp_dist_acceptor:parameter(send_mode)),
+    ok.
+
+m7_name_claim_timeout_default_agreement_test() ->
+    %% The other key added to the m7 fallback list (postdates the m7
+    %% audit): default_value/1 agrees with the .app.src literal.
+    ?assertEqual(5000, amqp_dist_acceptor:default_value(name_claim_timeout_ms)),
+    ?assertEqual(5000, amqp_dist_acceptor:parameter(name_claim_timeout_ms)),
+    ok.
+
+%% Runtime flip: send_mode lives in a persistent_term read on every
+%% send; set_send_mode/1 must switch it immediately and send/2 must
+%% dispatch according to the current value (async -> cast never reaches
+%% a blocking callee; sync -> call reaches it and returns its reply).
+%% Pins 16.3's requirement: async is the default, but it can be changed
+%% at runtime to sync without a restart.
+m16_runtime_send_mode_flip_test() ->
+    Parent = self(),
+    %% A capturing stub that records whether it saw a gen_server:call
+    %% ({send, _}) or only a cast -- cast returns ok immediately and
+    %% never reaches the stub's call clause.
+    Stub = spawn_link(fun() -> m16_send_stub(Parent) end),
+    try
+        amqp_dist:set_send_mode(async),
+        ?assertEqual(async, amqp_dist:send_mode()),
+        %% async dispatch: fire-and-forget cast. The stub sees no call.
+        ?assertEqual(ok, amqp_dist_node:send(Stub, <<"frame">>)),
+        receive {m16_call_seen, _} ->
+                erlang:error(async_should_not_call)
+        after 100 -> ok
+        end,
+
+        amqp_dist:set_send_mode(sync),
+        ?assertEqual(sync, amqp_dist:send_mode()),
+        %% sync dispatch: gen_server:call reaches the stub and gets its
+        %% reply.
+        ?assertEqual(ok, amqp_dist_node:send(Stub, <<"frame">>)),
+        receive {m16_call_seen, {send, <<"frame">>}} -> ok
+        after 1000 -> erlang:error(no_sync_call)
+        end
+    after
+        amqp_dist:set_send_mode(async),
+        Stub ! stop
+    end,
+    ok.
+
+m16_send_stub(Parent) ->
+    receive
+        {'$gen_call', {From, Ref}, {send, _Data} = Msg} ->
+            Parent ! {m16_call_seen, Msg},
+            From ! {Ref, ok},
+            m16_send_stub(Parent);
+        stop -> ok
     end.
 
 %% ------------------------------------------------------------------

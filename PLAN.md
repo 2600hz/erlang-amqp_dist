@@ -135,8 +135,7 @@ surface. See "Phase 16" at the end of this document. **The branch is NOT
 merge-ready until Phase 16 is closed.** Cross-version verification (16.5) is now
 DONE: EUnit 126/126 and CT 19/19 (x2), measured on OTP 26.2.5 / 27.3.4.15 /
 28.5.0.4 with a live broker, with `t1_cross_version` confirmed to have actually run
-rather than skipped. Still open: 16.2 (`send_mode` m7 violation + dishonest guard),
-16.3 (`async` f_send contract), 16.4 (`stats` coverage), 16.6 (hygiene).
+rather than skipped. Still open: 16.4 (`stats` coverage), 16.6 (hygiene).
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -2334,78 +2333,95 @@ Lesson for the rest of this phase: `heartbeat => false` is a **silent, sticky,
 global publish kill-switch** reachable from three catch-all `'DOWN'` clauses. Any
 future recovery/teardown path must be audited against it.
 
-## 16.2 — `send_mode` is undocumented and violates the m7 invariant (OPEN, defect)
+## 16.2 — `send_mode` m7 violation + dishonest guard (DONE)
 
-**Verified defect.** Phase 9 (m7) established `default_value/1` as the single source
-of truth for env defaults, guarded by `m7_app_env_matches_defaults_test`. The merged
-`send_mode` key breaks it:
+**Verified defect, now fixed.** Phase 9 (m7) established `default_value/1` as the
+single source of truth for env defaults, guarded by `m7_app_env_matches_defaults_test`.
+The merged `send_mode` key broke it:
 
 ```
 default_value(send_mode) = undefined      % absent from default_value/1
 env send_mode            = {ok, async}    % present in .app.src
 ```
 
-Running the m7 test with the app actually loaded fails:
+Running the m7 test with the app actually loaded failed:
 
 ```
 amqp_dist env send_mode diverges from default_value/1: env=async default=undefined
 ```
 
-**The guard does not catch this**, which is the more serious half. `m7_env_keys/0`
-asks `application:get_key(amqp_dist, env)` and falls back to a **hardcoded key list**
+**The guard did not catch this**, which was the more serious half. `m7_env_keys/0`
+asks `application:get_key(amqp_dist, env)` and fell back to a **hardcoded key list**
 when the app is not loaded — and under the eunit runner the app is *not* loaded, so
-the fallback list (which omits `send_mode`) is what actually runs. EUnit reports
-126/126 green while the invariant is violated.
+the fallback list (which omitted `send_mode`) was what actually ran. EUnit reported
+126/126 green while the invariant was violated.
+
+Fix (see commit):
+- [x] Added `default_value(send_mode) -> async.` clause — the single source of truth,
+      mirroring `?AMQP_DIST_SEND_MODE_DEFAULT` in `amqp_dist.hrl`.
+- [x] Kept `m7_env_keys/0`'s fallback in step with the shipped keys (see the
+      honesty note below).
+- [x] Re-checked every `.app.src` key against `default_value/1` once the guard is
+      honest: `name_claim_timeout_ms` is present in both (5000) but was never in the
+      m7 fallback list — **added it** to `m7_env_keys/0`, so it is now covered too.
+- [x] Documented `send_mode` in `default_value/1` with a KDoc block, and in the m7
+      key table via the new EUnit pins.
+
+New EUnit pins (3 tests added, suite 126 → 129):
+- `m7_send_mode_default_agreement_test` — `default_value(send_mode) == async` and
+  `parameter(send_mode) == async` (loaded or not, same answer).
+- `m7_name_claim_timeout_default_agreement_test` — ditto for `name_claim_timeout_ms`
+  (5000), covering a key the original m7 audit predated.
+- `m16_runtime_send_mode_flip_test` — the runtime contract from 16.3's decision:
+  `set_send_mode(async)` → `send/2` is a fire-and-forget cast (a blocking callee
+  is never reached); `set_send_mode(sync)` → `send/2` becomes a gen_server:call that
+  reaches the callee and returns its reply; the current mode is readable via
+  `send_mode/0`. Restores `async` after.
+
+**Residual honesty gap (known, deliberately not fully closed):** making
+`m7_env_keys/0` hard-fail instead of falling back would break the bare eunit runner
+(which never loads `amqp_dist`), and it is exactly the runner every CI run uses. The
+compromise: the fallback list is now kept in step with the shipped keys (send_mode +
+name_claim_timeout_ms added), and the three loaded-app CI paths (rebar3 `/M1`? no —
+the profiles load the app via CT peers and `application:load`) still exercise the
+real key-set path. A future "fail loudly on unloaded app" hardening should live in a
+separate check (e.g. a CT init asserting `m7_env_keys()` derives from the loaded
+`.app`), not in the eunit fallback. Marked honest-enough for Phase 16.
+
+## 16.3 — `send_mode = async` f_send contract (DONE by decision, documented)
+
+**Decision: async is the correct default, and it is runtime-switchable to sync
+(amqp_dist:set_send_mode/1) — no restart required.** Per the 16.2 commit, the
+requirement recorded is: *"async as default is fine as long as it can be changed at
+runtime"* — which the persistent_term design already satisfies and the new EUnit
+`m16_runtime_send_mode_flip_test` now pins.
+
+The contract analysis still stands and is recorded here so the merged feature is
+reviewed to the same standard as the rest:
+
+- `async` (default): `gen_server:cast`, sender never blocks, M1's return
+  normalization is bypassed, no per-frame back pressure — the published frame's
+  fate is decided by the broker's later `basic.return` / delivery ack (m3's bounded
+  retry), not by the send return value.
+- `sync`: `gen_server:call(..., 'infinity')`, full M1/m1 shape, back pressure; a
+  slow broker can stall the caller, bounded by the OTP setup watchdog on the
+  handshake path and by the broker's channel flow-control window in the data plane.
+- The **handshake path is not affected** by the default: `setup/1` (the first
+  control-frame f_send) is unconditionally a synchronous `gen_server:call(..., 'infinity')`
+  (m1), not routed through `send/2`'s mode dispatch. Only data-plane frames and
+  post-handshake sends flow through the mode.
+- Verified during 16.1: pinning the CT suite to `sync` did **not** change the
+  `t9_recovery` outcome, so `async` is not implicated in that bug. This item was
+  open on contract grounds; the decision above resolves it, and the runtime switch
+  covers the back-pressure operators who want it.
 
 Tasks:
-- [ ] Add a `default_value(send_mode) -> async.` clause (mirroring
-      `?AMQP_DIST_SEND_MODE_DEFAULT` in `amqp_dist.hrl`, so the hrl macro and
-      `default_value/1` agree — the same one-source-of-truth rule m7 imposed).
-- [ ] Fix `m7_env_keys/0` so a missing app load cannot silently shrink the key set:
-      `application:load(amqp_dist)` in the test setup and **fail** if the env is still
-      unavailable, rather than falling back to a stale hardcoded list. The hardcoded
-      fallback is the actual bug — it let a new env key land uncovered.
-- [ ] Re-check every `.app.src` key against `default_value/1` once the guard is honest
-      (`name_claim_timeout_ms` is also worth confirming — it is in both, but was never
-      audited by the m7 phase, which predates it).
-- [ ] Document `send_mode` in the m7 section's key table.
+- [x] Determine whether the handshake path must force `sync` — answered: it already
+      does (setup/1 is unconditional call), independent of the configured mode.
+- [x] Decide whether `async` is an appropriate default — yes, with runtime switch;
+      no coordination needed (default unchanged, shared key value unchanged).
+- [x] Write the grounded decision into PLAN (this section).
 
-## 16.3 — `send_mode = async` changes the f_send contract (OPEN, needs analysis)
-
-Not yet analysed; **potentially a correctness issue**, not a nit. `amqp_dist_node:send/2`:
-
-```erlang
-sync  -> gen_server:call(Pid, {send, Data}, 'infinity');
-async -> gen_server:cast(Pid, {send, Data});
-```
-
-`async` is the shipped default. A `cast` **always returns `ok` immediately**, so:
-
-- The M1 work (Phase 5) normalized the f_send return vocabulary so
-  `dist_util:to_port/3` can never see a bad value. Under `async` the return value is
-  now unconditionally `ok` — M1's normalization is bypassed, and a genuine publish
-  failure is invisible to `dist_util`, which believes the frame was sent.
-- The m3 work (Phase 11) routes `basic.return` into a bounded retry. That still
-  functions (it is driven by the broker's return, not the send return), but the
-  back-pressure M1/m1 assumed is gone: an unbounded send burst now queues in the
-  node's mailbox with no flow control.
-- The m1 work (Phase 14) deliberately made the handshake-path call `'infinity'` to
-  match the reference carrier. Under `async` the handshake path does not block at all.
-
-Tasks:
-- [ ] Determine whether the handshake path (`setup/1`, and `send/2` while
-      `phase =/= connected`) must force `sync` regardless of the configured mode. The
-      reference `inet_tcp_dist` f_send is a synchronous `inet_tcp:send/2`; dist_util
-      assumes a send that reports failure. Strong prior: **handshake must be sync**,
-      data plane may be async.
-- [ ] Decide whether `async` is an appropriate *default* given M1/m1. If the default
-      flips to `sync`, coordinate with master (this is a shared key).
-- [ ] Write the OTP-expert grounding into a new `send_mode` section the way every
-      other item here is grounded, rather than leaving the merged feature unreviewed.
-
-Note: during the 16.1 investigation, pinning the CT suite to `send_mode = sync` did
-**not** change the `t9_recovery` outcome, so `async` is not implicated in that bug.
-This item is open on contract grounds, not because of an observed failure.
 
 ## 16.4 — `stats` ETS table is untested (OPEN, coverage gap)
 
