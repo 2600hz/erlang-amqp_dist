@@ -999,6 +999,210 @@ m16_send_stub(Parent) ->
     end.
 
 %% ------------------------------------------------------------------
+%% 16.4 - stats ETS table (per-link byte counters)
+%% ------------------------------------------------------------------
+%%
+%% 0c1276a added per-link byte counters in a shared PUBLIC ETS table
+%% (`amqp_dist_node_stats', created racily by whichever link gets there
+%% first) and `stats/1' is what `net_kernel:nodes_info/0' reads. Before
+%% this phase the surface was completely untested (read_stats/bump_stat
+%% 0% eunit). These tests pin the invariants the production code leans
+%% on: idempotent table creation under a concurrent-creation race, the
+%% hot-reload default row (bump on a missing key), the zero-increment
+%% no-op, silent teardown, and the legacy 4-tuple `stats/1' shape.
+%%
+%% The suite cannot instantiate amqp_dist_node without a broker (init
+%% opens a channel), so the primitives are exercised directly -- the
+%% same technique as the m3/m6 callback tests. Row key is always the
+%% CALLING process (self()), matching production (init inserts
+%% {self(), 0, 0}; bump/drop use self()).
+%% ------------------------------------------------------------------
+
+%% Creating the table creates it exactly once. It is a named, public,
+%% `set' table keyed by pid (keypos 1) with write+read concurrency --
+%% the shape the comment on ?STATS_TAB promises; a nod towards pinning
+%% that so a future "optimization" does not silently change the sharing
+%% model `net_kernel:nodes_info/0' readers depend on.
+m164_stats_table_shape_test() ->
+    ok = m164_ensure_clean_table(),
+    [] = ets:tab2list(m164_tab()),
+    TInfo = ets:info(m164_tab()),
+    true = proplists:get_value(named_table, TInfo),   % boolean
+    'public' = proplists:get_value(protection, TInfo),
+    'set' = proplists:get_value(type, TInfo),
+    1 = proplists:get_value(keypos, TInfo),
+    true = proplists:get_value(write_concurrency, TInfo),
+    true = proplists:get_value(read_concurrency, TInfo),
+    %% Calling it twice (second time the table already exists) is a
+    %% clean ok and leaves the same single table in place.
+    ok = amqp_dist_node:ensure_stats_table(),
+    ok = amqp_dist_node:ensure_stats_table(),
+    ?assertNotEqual(undefined, ets:whereis(m164_tab())),
+    ok.
+
+%% Idempotency under a concurrent-creation race: N processes calling
+%% ensure_stats_table simultaneously with no table present must all
+%% return ok and end with exactly ONE table. This pins the `badarg'
+%% swallow path in ensure_stats_table/0 -- the moment a peer's
+%% ets:new/2 wins the race, every loser's ets:new must raise badarg and
+%% be swallowed rather than crash the caller.
+%%
+%% NOTE (ETS ownership): a named table is OWNED by the process that
+%% created it and is deleted when that owner dies. Production callers
+%% are long-lived gen_servers (each amqp_dist_node), so the survivor is
+%% the first node -- but a SHORT-LIVED test worker would take its table
+%% to the grave. The workers therefore stay alive until the race is
+%% observed, then are stopped by the test process.
+m164_stats_concurrent_create_test() ->
+    ok = m164_drop_table_if_any(),
+    N = 8,
+    Parent = self(),
+    Refs = [begin
+                Ref = make_ref(),
+                spawn_link(fun() -> m164_race_worker(Parent, Ref) end),
+                Ref
+            end || _ <- lists:seq(1, N)],
+    Res = [receive {Ref, R} -> R after 5000 -> timeout end || Ref <- Refs],
+    true = lists:all(fun(R) -> R =:= ok end, Res),
+    ?assertNotEqual(undefined, ets:whereis(m164_tab())),
+    %% Exactly one table exists under the name (a second race winner
+    %% would have 405'd into the swallow and left no orphan table).
+    ?assertEqual(1, length([T || T <- ets:all(),
+                                 ets:info(T, name) =:= m164_tab()])),
+    [Ref ! stop || Ref <- Refs],
+    ok.
+
+%% A concurrent-create worker: run ensure_stats_table/0, report the
+%% result, then WAIT (so the table it may have created survives long
+%% enough for the assertions -- see the ownership note above).
+m164_race_worker(Parent, Ref) ->
+    R = catch amqp_dist_node:ensure_stats_table(),
+    Parent ! {Ref, R},
+    receive stop -> ok end.
+
+%% bump_stat: the hot-reload default-row path. bump on a MISSING key
+%% auto-inserts the row ({self(), 0, 0}) via the update_counter default
+%% arg, then increments -- exactly the case the comment describes
+%% (processes that picked up the new code without going through the new
+%% init/1). Two successive bumps accumulate (Recv and Sent are
+%% independent columns).
+m164_stats_bump_missing_row_test() ->
+    ok = m164_ensure_clean_table(),
+    %% No row for us yet: {Recv, Sent} = {0, 0}.
+    ?assertEqual({0, 0}, amqp_dist_node:read_stats(self())),
+    %% First bump auto-inserts the row then increments 2's column.
+    ok = amqp_dist_node:bump_stat(2, 100),
+    ?assertEqual({100, 0}, amqp_dist_node:read_stats(self())),
+    ok = amqp_dist_node:bump_stat(2, 50),
+    ok = amqp_dist_node:bump_stat(3, 25),
+    ?assertEqual({150, 25}, amqp_dist_node:read_stats(self())),
+    ok.
+
+%% Bumping column 3 (Sent) against a fresh table (where row 3 starts at
+%% 0 by the default tuple) works the same way, and the two columns are
+%% orthogonal.
+m164_stats_bump_columns_test() ->
+    ok = m164_ensure_clean_table(),
+    ok = amqp_dist_node:bump_stat(3, 7),
+    ?assertEqual({0, 7}, amqp_dist_node:read_stats(self())),
+    ok = amqp_dist_node:bump_stat(2, 3),
+    ?assertEqual({3, 7}, amqp_dist_node:read_stats(self())),
+    ok.
+
+%% A zero increment is a strict no-op: no table is created, no row is
+%% inserted (the guard clause bump_stat(_Pos, 0) -> ok). This pins the
+%% hot-path behavior -- publish/2 with heartbeat=false returns {0, 0}
+%% and the callers bump with Size 0, which must not create tables/rows
+%% on every silent-drop.
+m164_stats_zero_bump_test() ->
+    ok = m164_drop_table_if_any(),
+    ?assertEqual(undefined, ets:whereis(m164_tab())),
+    ok = amqp_dist_node:bump_stat(3, 0),
+    %% The table must still NOT exist: no row, no table, no side effect.
+    ?assertEqual(undefined, ets:whereis(m164_tab())),
+    ?assertEqual({0, 0}, amqp_dist_node:read_stats(self())),
+    ok.
+
+%% drop_stats_row: silent on a missing row AND on a missing table; after
+%% a bump it removes exactly OUR row (other pids' rows stay).
+m164_stats_drop_row_test() ->
+    ok = m164_ensure_clean_table(),
+    ok = amqp_dist_node:bump_stat(2, 10),
+    ?assertEqual({10, 0}, amqp_dist_node:read_stats(self())),
+    ok = amqp_dist_node:drop_stats_row(),
+    ?assertEqual({0, 0}, amqp_dist_node:read_stats(self())),
+    %% Empty table now; dropping again is a silent no-op.
+    [] = ets:tab2list(m164_tab()),
+    ok = amqp_dist_node:drop_stats_row(),
+    ok.
+
+m164_stats_drop_missing_table_test() ->
+    ok = m164_drop_table_if_any(),
+    ?assertEqual(undefined, ets:whereis(m164_tab())),
+    ok = amqp_dist_node:drop_stats_row(),
+    ok.
+
+%% read_stats: missing table and missing row both read as {0, 0}; a
+%% real row reads through; stats/1 (what net_kernel:nodes_info/0 calls)
+%% returns the legacy 4-tuple with the pending flag always `false'.
+m164_stats_read_and_shape_test() ->
+    ok = m164_ensure_clean_table(),
+    ?assertEqual({0, 0}, amqp_dist_node:read_stats(self())),
+    ?assertEqual({ok, 0, 0, false}, amqp_dist_node:stats(self())),
+    ok = amqp_dist_node:bump_stat(2, 5),
+    ok = amqp_dist_node:bump_stat(3, 6),
+    ?assertEqual({5, 6}, amqp_dist_node:read_stats(self())),
+    ?assertEqual({ok, 5, 6, false}, amqp_dist_node:stats(self())),
+    ok.
+
+%% read_stats must never crash: a table that gets deleted out from
+%% under a reader (another writer's terminate, or the test's own
+%% cleanup) collapses to {0, 0} -- the try/catch in read_stats/1.
+m164_stats_read_after_drop_test() ->
+    ok = m164_drop_table_if_any(),
+    ?assertEqual({0, 0}, amqp_dist_node:read_stats(self())),
+    ok = amqp_dist_node:ensure_stats_table(),
+    _ = ets:delete(m164_tab()),   % blow the table away beneath us
+    ?assertEqual({0, 0}, amqp_dist_node:read_stats(self())),
+    ok.
+
+%% Source pin: the production terminate/2 clauses must ALL call
+%% drop_stats_row/0 first thing, so a long-lived node does not leak one
+%% ETS row per dead link (PLAN 16.4: "confirm terminate/2 ->
+%% drop_stats_row/0 actually runs on every stop path"). The rendered
+%% source is scanned because a live gen_server terminate cannot be
+%% driven without a broker; the three terminate/2 heads (shutdown,
+%% killed, anything-else) each begin with drop_stats_row().
+m164_stats_terminate_drops_row_test() ->
+    Src = source_of(amqp_dist_node),
+    %% Every terminate/2 clause must start with drop_stats_row().
+    ?assertNotEqual(nomatch, string:find(Src, "terminate(shutdown, State) ->\n    drop_stats_row()")),
+    ?assertNotEqual(nomatch, string:find(Src, "terminate(killed, State) ->\n    drop_stats_row()")),
+    ?assertNotEqual(nomatch, string:find(Src, "terminate(Reason, State) ->\n    drop_stats_row()")),
+    %% init/1 must create the row for its pid so the counters exist from
+    %% the moment the node starts. The macro ?STATS_TAB renders expanded
+    %% in the abstract code, so the literal is the table name (not the
+    %% macro spelling); the INSERT stays right after init/1's prologue.
+    ?assertNotEqual(nomatch, string:find(Src, "ets:insert(amqp_dist_node_stats, {self(), 0, 0})")),
+    ok.
+
+%% Cleanup helper: remove the shared table and any leftover rows so
+%% tests run deterministically (EUnit order is not guaranteed). Always
+%% returns ok (the callers `ok =` it).
+m164_drop_table_if_any() ->
+    case ets:whereis(m164_tab()) of
+        undefined -> ok;
+        _ -> _ = catch ets:delete(m164_tab()),
+             ok
+    end.
+
+m164_ensure_clean_table() ->
+    ok = m164_drop_table_if_any(),
+    ok = amqp_dist_node:ensure_stats_table().
+
+m164_tab() -> 'amqp_dist_node_stats'.
+
+%% ------------------------------------------------------------------
 %% M2 - getopts/2 shape ({ok, Opts} | {error, Reason})
 %% ------------------------------------------------------------------
 %%

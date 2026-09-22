@@ -1124,6 +1124,11 @@ do_role("t9_channel_kill", [PeerAtom, WaitMs]) ->
     OldChannel = maps:get(channel, Before),
     OldConn = maps:get(connection, Before),
     Queue = maps:get(queue, Before),
+    %% 16.4: snapshot the link's byte counters BEFORE the channel loss.
+    %% c4_swap/2 keeps the same node pid, so the stats row (keyed by
+    %% that pid) must survive the rebuild -- the counters are continuous
+    %% across recovery, never reset.
+    StatsBefore = sanitize(amqp_dist_node:stats(PeerNode)),
     %% Force a 406: re-declare the node's exclusive queue (declared
     %% durable=false/auto_delete=true) with durable=true. The server
     %% sends channel.close 406; the channel exits cleanly; the broker
@@ -1145,6 +1150,12 @@ do_role("t9_channel_kill", [PeerAtom, WaitMs]) ->
                               end
                       end, erlang:min(WaitMsN, 20000), 250),
     timer:sleep(250),
+    %% 16.4: after the rebuild, the stats row for the SAME node pid must
+    %% still exist and the counters must be CONTINUOUS (>= the pre-loss
+    %% snapshot -- traffic may have flowed during the rebuild; they must
+    %% never reset to {0,0} just because the channel/connection were
+    %% rebuilt).
+    StatsAfter = sanitize(amqp_dist_node:stats(PeerNode)),
     #{peer => Peer
      ,node_pid => erlang:pid_to_list(PeerNode)
      ,rpc_before => sanitize(RpcBefore)
@@ -1159,6 +1170,8 @@ do_role("t9_channel_kill", [PeerAtom, WaitMs]) ->
      ,peer_still_in_nodes => lists:member(Peer, erlang:nodes())
      ,connection_changed => maps:get(connection, Rebuilt, undefined) =/= OldConn
      ,rpc_after => sanitize(rpc_retry(fun() -> rpc:call(Peer, erlang, node, [], 5000) end, 8))
+     ,stats_before => StatsBefore
+     ,stats_after => StatsAfter
      };
 
 %% ------------------------------------------------------------------

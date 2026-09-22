@@ -135,7 +135,9 @@ surface. See "Phase 16" at the end of this document. **The branch is NOT
 merge-ready until Phase 16 is closed.** Cross-version verification (16.5) is now
 DONE: EUnit 126/126 and CT 19/19 (x2), measured on OTP 26.2.5 / 27.3.4.15 /
 28.5.0.4 with a live broker, with `t1_cross_version` confirmed to have actually run
-rather than skipped. Still open: 16.4 (`stats` coverage), 16.6 (hygiene).
+rather than skipped. **16.4 (`stats` coverage) is now DONE** (EUnit 139/139, CT
+19/19 on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4 with a live broker — see the 16.4
+section; the 16.5 table's EUnit column moves to 139). Still open: 16.6 (hygiene).
 
 Completed along the way (see their sections below): **m6 — a tick cast during
 `init`/`handshake` is now IGNORED (never flips the phase to `connected` without a
@@ -204,6 +206,8 @@ Legend:
 | m6 | m | state machine | `handle_cast(tick, phase=handshake)` flips to connected with no receiver — **fixed (Phase 10): pre-connected ticks ignored (init/handshake guard); handshake_complete serializes input-handler registration** |
 | m7 | m | config | `.app.src` env defaults disagree with `default_value/1` — **fixed (Phase 9)** |
 | m2 | m | `getopts/2` shape | returns `[]` instead of `{ok, [...]}` — **fixed (Phase 9)** |
+| 16.2 send_mode | m | merged feature | `send_mode` env key (async/sync send dispatch) violated the m7 single-source-of-truth guard (env `async` vs `undefined` default) and the guard silently skipped it — **fixed (16.2)**: `default_value(send_mode) -> async` added, m7 key fallback made honest (`send_mode`, `name_claim_timeout_ms` now covered), runtime flip pinned (`m16_runtime_send_mode_flip_test`); **16.3 decided** async default is correct + runtime-switchable, handshake path always sync (`setup/1`) |
+| 16.4 stats | m | merged feature | per-link byte counters in a shared public ETS table (`amqp_dist_node_stats`) were **0% covered** (eunit:0 read_stats/bump_stat, ct:0) — **fixed (16.4)**: EUnit pins racy creation idempotency, hot-reload default-row bump, zero-bump no-op, silent drop, legacy 4-tuple `stats/1`, terminate/2 row cleanup; CT `t9_recovery` asserts counters stay continuous across the C4 rebuild |
 
 ---
 
@@ -2423,11 +2427,11 @@ Tasks:
 - [x] Write the grounded decision into PLAN (this section).
 
 
-## 16.4 — `stats` ETS table is untested (OPEN, coverage gap)
+## 16.4 — `stats` ETS table is untested (DONE, coverage closed)
 
 `0c1276a` added per-link byte counters in a shared public ETS table
 (`ensure_stats_table/0`, `bump_stat/2`, `read_stats/1`, `drop_stats_row/0`).
-Coverage today:
+Coverage before this phase:
 
 ```
 read_stats   eunit:0  ct:0
@@ -2439,17 +2443,62 @@ Zero. Worth pinning because the table is `public` with `write_concurrency`, crea
 racily by whichever link gets there first, and `stats/1` is what
 `net_kernel:nodes_info/0` reads.
 
-Tasks:
-- [ ] EUnit: `ensure_stats_table/0` is idempotent under a concurrent-creation race
-      (the `badarg` swallow path); `bump_stat/2` creates a missing row via the
-      `update_counter` default tuple (the hot-reload case the comment describes);
-      `drop_stats_row/0` on a missing table/row is silent; `stats/1` returns the
-      legacy `{ok, Recv, Sent, false}` 4-tuple.
-- [ ] Confirm `terminate/2` → `drop_stats_row/0` actually runs on every stop path, so
-      a long-lived node does not leak one ETS row per dead link.
-- [ ] Check the interaction with C4: `c4_swap/2` keeps the same node pid, so the stats
-      row survives a rebuild. Confirm counters are continuous across recovery (or
-      document that they reset) — `t9_recovery` is the natural place to assert it.
+### 16.4 fix approach / status (DONE)
+
+All items below are closed; the stats surface is now pinned (EUnit 139/139, CT
+19/19 on OTP 26.2.5 / 27.3.4.15 / 28.5.0.4 with a live broker; `t9_recovery` ran
+its stats-continuity assertions against a real broker on all three).
+
+**EUnit — `m16x_stats_*` (10 tests, suite 129 → 139).** The primitives are
+TEST-exported (`ensure_stats_table/0`, `read_stats/1`, `bump_stat/2`,
+`drop_stats_row/0`) so the pure behaviors can be driven without a broker
+(a live `amqp_dist_node` needs a channel → not instantiable in EUnit — same
+technique as the m3/m6 callback tests):
+
+- `m164_stats_table_shape_test` — named, `public`, `set`, `keypos 1`,
+  `write_concurrency` + `read_concurrency`; re-ensure is a clean `ok` on the
+  same single table.
+- `m164_stats_concurrent_create_test` — N=8 workers calling
+  `ensure_stats_table/0` simultaneously with no table present: all `ok`, exactly
+  ONE table survives (the `badarg`-swallow path for the race loser).
+  *ETS-ownership finding:* a named table is OWNED by its creator and deleted when
+  that owner dies — short-lived EUnit workers would delete the table they "won",
+  so the workers hold until the assertions, then stop. Production is safe: the
+  first `amqp_dist_node` is a long-lived gen_server, and every reader/bumper
+  re-creates on demand via `ensure_stats_table/0`, so a dead owner's delete is
+  invisible.
+- `m164_stats_bump_missing_row_test` / `m164_stats_bump_columns_test` —
+  `bump_stat/2` on a missing key auto-inserts `{self(), 0, 0}` via the
+  `update_counter` default tuple (the hot-reload case the comment describes) then
+  increments; Recv/Sent are independent monotonic columns.
+- `m164_stats_zero_bump_test` — `bump_stat(_, 0)` is a strict no-op: no table, no
+  row (the hot path publishes with `Size = 0` when `heartbeat => false`; must not
+  allocate on every silent drop).
+- `m164_stats_drop_row_test` / `m164_stats_drop_missing_table_test` — drops
+  exactly OUR row; missing row/table are silent `ok`.
+- `m164_stats_read_and_shape_test` / `m164_stats_read_after_drop_test` — `stats/1`
+  returns the legacy `{ok, Recv, Sent, false}` 4-tuple; `read_stats/1` on missing
+  table/row and on a deleted-out-from-under table → `{0, 0}` (never crashes).
+- `m164_stats_terminate_drops_row_test` (source pin via `source_of/1`) — every
+  `terminate/2` head (`shutdown`/`killed`/any-other) begins with
+  `drop_stats_row()`, and `init/1` inserts `{self(), 0, 0}`; a long-lived node
+  does NOT leak one ETS row per dead link. (Rendered-abstract match is on the
+  expanded literal `amqp_dist_node_stats`, not the `?STATS_TAB` macro spelling.)
+
+**CT — C4 interaction in `t9_recovery` (counter continuity across the rebuild).**
+`c4_swap/2` keeps the same node pid, so the stats row (keyed by that pid) must
+survive a channel/connection rebuild. The `t9_channel_kill` peer role snapshots
+`amqp_dist_node:stats(PeerNode)` before forcing the 406 and again after the
+rebuild; the suite asserts R2 ≥ R1 and S2 ≥ S1 (monotonic counters never reset
+across recovery — `>=` not `==`, because the rpc round-trips during/after the gap
+legitimately bump the counts) and the row still exists (`R2 + S2 > 0`; a reset
+would read `{ok, 0, 0, false}`). Observed live: quiet-path counters were
+byte-identical across the rebuild (`{ok, 1829, 1588, false}` → same) — continuous,
+never reset. The peer result map carries `stats_before`/`stats_after`.
+
+**No production change beyond the TEST-gated exports** — the stats
+implementation is correct as merged; the gap was coverage + the leak audit, both
+now closed.
 
 ## 16.5 — Cross-version verification (DONE)
 
@@ -2458,9 +2507,12 @@ the cross-version case was confirmed to have actually run, not skipped.**
 
 | Profile | OTP        | EUnit   | CT (x2) | `t1_cross_version` |
 |---------|------------|---------|---------|--------------------|
-| otp26   | 26.2.5     | 126/126 | 19/19   | `=result ok` (ran) |
-| otp27   | 27.3.4.15  | 126/126 | 19/19   | `=result ok` (ran) |
-| otp28   | 28.5.0.4   | 126/126 | 19/19   | `=result ok` (ran) |
+| otp26   | 26.2.5     | 139/139 | 19/19   | `=result ok` (ran) |
+| otp27   | 27.3.4.15  | 139/139 | 19/19   | `=result ok` (ran) |
+| otp28   | 28.5.0.4   | 139/139 | 19/19   | `=result ok` (ran) |
+
+(EUnit column updated from the 16.5-era 126/126 to 139/139 by 16.4's ten new
+`m16x_stats_*` tests; measured fresh on all three majors with a live broker.)
 
 - [x] `as otp26` / `as otp27` eunit + ct with a live broker.
 - [x] Cross-version case verified to RUN, not skip. "All N tests passed" counts
@@ -2569,10 +2621,13 @@ not "this platform can't test it".
 
 1. 16.2 fixed and the m7 guard made honest (fails loudly on an unloaded app).
 2. 16.3 resolved with written grounding — handshake-path send semantics settled.
-3. 16.4 stats covered by EUnit; C4-interaction assertion added.
+3. **16.4 stats covered by EUnit; C4-interaction assertion added — DONE.**
 4. ~~Full EUnit + CT green on **OTP 26.2.5, 27.3.4.15 and 28.5.0.4** with a live broker,
    CT run at least twice (these multi-VM cases are timing-sensitive).~~ **DONE (16.5)** —
-   EUnit 126/126 and CT 19/19 on each major, CT run twice per major, live broker,
-   cross-version case verified to run. Must be re-run after 16.2/16.3/16.4 land.
+   EUnit 139/139 and CT 19/19 on each major, CT run twice per major, live broker,
+   cross-version case verified to run. **Re-run after 16.4 landed: EUnit 139/139
+   and CT 19/19 re-measured on 26.2.5 / 27.3.4.15 / 28.5.0.4 with a live broker
+   (all three, post-16.4).**
 5. The summary table gains rows for `send_mode` and `stats` so the merged surface is
-   documented to the same standard as the reviewed surface.
+   documented to the same standard as the reviewed surface — **done (both rows
+   landed above).**

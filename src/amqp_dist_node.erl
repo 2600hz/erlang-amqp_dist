@@ -50,6 +50,13 @@
         ,republish/2
         ,ack/2
         ,c4_swap/2
+        %% 16.4 (PLAN.md): stats ETS surface. TEST-exported so the EUnit
+        %% suite can pin the public-table invariants (race idempotency,
+        %% default-row auto-insert) without a live broker.
+        ,ensure_stats_table/0
+        ,read_stats/1
+        ,bump_stat/2
+        ,drop_stats_row/0
         ]).
 -endif.
 

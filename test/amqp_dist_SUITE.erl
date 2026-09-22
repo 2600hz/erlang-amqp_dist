@@ -867,7 +867,21 @@ t9_recovery(Config) ->
             %% node name (we probe the friend from the observer VM).
             true = maps:get(phase_after, Map) =:= connected,
             true = maps:get(rpc_after, Map) =:= list_to_atom(FriendName),
-            ct:log("t9_recovery: channel loss recovered; data path survived", []),
+            %% 16.4: the stats row is keyed by the NODE PID, which
+            %% survives c4_swap -- so the counters must NOT reset across
+            %% the rebuild. Neither direction may have dropped below the
+            %% pre-loss snapshot (the count is monotonic per link; some
+            %% traffic may have flowed during the rebuild). Asserting
+            %% >= (not ==) keeps the case deterministic; the row must
+            %% also still exist (a reset would read {ok, 0, 0, false}).
+            #{stats_before := {ok, SBRecv, SBSent, false},
+              stats_after := {ok, SARecv, SASent, _}} = Map,
+            true = is_integer(SBRecv) andalso is_integer(SBSent),
+            true = (SARecv >= SBRecv) andalso (SASent >= SBSent),
+            true = (SARecv + SASent) > 0,
+            ct:log("t9_recovery: channel loss recovered; data path "
+                   "survived; stats continuous: before=~p after=~p",
+                   [{SBRecv, SBSent}, {SARecv, SASent}]),
             ok
         after
             kill_peers([PO])
