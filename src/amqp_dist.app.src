@@ -1,13 +1,27 @@
 {application,amqp_dist,
              [{applications,[kernel,stdlib,amqp_client]},
               {description,"amqp protocol distribution"},
+              %% m7 (PLAN.md): these defaults MUST match
+              %% amqp_dist_acceptor:default_value/1 exactly. parameter/1
+              %% reads application:get_env with default_value/1 as the
+              %% fallback, so a loaded-but-not-tuned app (operator
+              %% relies on the env shipped here) and an app that is not
+              %% loaded at all (net_kernel/peer boot before amqp_dist is
+              %% loaded) must observe the SAME values -- a divergence
+              %% silently flips heartbeat frequency / timeout detection
+              %% and reconnect pacing by 1.5x depending on load state.
+              %% source of truth: default_value/1 in
+              %% amqp_dist_acceptor.erl; keep these literals in sync
+              %% (the m7 EUnit suite asserts the agreement).
               {env,[
-                  {heartbeat_period_ms, 30000},
-                  {heartbeat_timeout_ms, 45000},
+                  {heartbeat_period_ms, 45000},
+                  {heartbeat_timeout_ms, 60000},
                   {connection_timeout_ms, 10000},
-                  {pause_before_reconnect_ms, 3500},
+                  {pause_before_reconnect_ms, 15000},
                   {server_call_timeout_ms, 750},
-                  {send_mode, async}
+                  {send_mode, async},
+                  {name_claim_timeout_ms, 5000},
+                  {max_payload_size, 67108864}
               ]},
               {modules,[]},
               {registered,[]},
