@@ -54,9 +54,11 @@
                       ]).
 -define(AMQP_DIST_ERLANGS_DEFAULT, "/home/james/local/lib/erlangs").
 %% OTP-expert verified: dist_util mandatory flag set is identical across
-%% OTP 26.2.5 and 28.5.0.4 (runtime erts_internal:get_dflags#mandatory =
-%% 16#403070F94 on both); the only default-flag delta is DFLAG_ALTACT_SIG
-%% (0x2000000000, 28-only, "hopefully"/non-mandatory).
+%% OTP 26.2.5, 27.3.4.15 and 28.5.0.4 (measured via
+%% erts_internal:get_dflags/0 on this machine: mandatory = 16#403070F94
+%% on all three); the only default-flag delta is DFLAG_ALTACT_SIG
+%% (0x2000000000, 28-only, "hopefully"/non-mandatory). OTP 27 is
+%% byte-identical to 26 (default 0xD07DF7FBC on both; 28 = 0x2D07DF7FBC).
 -define(OTP_MANDATORY_DFLAGS, 16#403070F94).
 -define(DFLAG_ALTACT_SIG, 16#2000000000).
 
@@ -190,35 +192,45 @@ is_pid2({sanitized_pid, _}) -> true;
 is_pid2(_) -> false.
 
 %% ------------------------------------------------------------------
-%% T1 - cross-version handshake: OTP 26.2.5 <-> OTP 28.5.0.4
+%% T1 - cross-version handshake: OTP major <-> OTP 28
 %%
-%% Same mutual-discovery scenario as t1_handshake, but peer A runs the
-%% OTP 26 beams (built by the 'otp26' rebar3 profile) under the OTP 26
-%% erl while peer B runs the OTP 28 beams/profile. Both ends use their
-%% own OTP's dist_util/net_kernel/amqp_dist, so this pins the dist
-%% handshake wire-compat across majors (T1 cross-version).
+%% Same mutual-discovery scenario as t1_handshake, but the two peers run
+%% DIFFERENT OTP majors. The pair is derived from the profile this CT run
+%% was built under (cross_version_pair/0), so OTP 27 participates instead
+%% of every run re-testing the same 26<->28 pair:
 %%
-%% OTP-expert note (verified against 26.2.5/28.5.0.4 sources + VMs): the
-%% handshake is byte-identical; mandatory dflags are identical
-%% (16#403070F94); the only default-flag delta is DFLAG_ALTACT_SIG
-%% (0x2000000000), which is non-mandatory and downgrades gracefully.
-%% We therefore assert: (a) same relaxed connection invariant as
-%% t1_handshake, (b) identical mandatory dflag sets on both peers,
-%% (c) the default-flag difference is exactly ALTACT_SIG, and
-%% (d) mandatory matches the known OTP 26/28 constant as a future-OTP
-%% tripwire. Skipped when the other profile's OTP + _build tree is not
-%% present (e.g. only one OTP was built).
+%%   otp26 run -> peer A: OTP 26, peer B: OTP 28   (widest span)
+%%   otp27 run -> peer A: OTP 27, peer B: OTP 28   (27 participates)
+%%   otp28 run -> peer A: OTP 26, peer B: OTP 28   (widest span)
+%%
+%% Each peer runs its own OTP's dist_util/net_kernel/amqp_dist (built by
+%% that profile), so this pins dist handshake wire-compat across majors.
+%%
+%% OTP-expert note (verified against 26.2.5/27.3.4.15/28.5.0.4 sources +
+%% VMs; dflags re-measured 2026-09): the handshake is byte-identical;
+%% mandatory dflags are identical on all three majors (16#403070F94); the
+%% only default-flag delta vs 26/27 is DFLAG_ALTACT_SIG (0x2000000000,
+%% 28-only, non-mandatory and downgrades gracefully). We therefore
+%% assert: (a) same relaxed connection invariant as t1_handshake,
+%% (b) identical mandatory dflag sets on both peers, (c) the default-flag
+%% difference is exactly ALTACT_SIG, and (d) mandatory matches the known
+%% 26/27/28 constant as a future-OTP tripwire. Skipped when either
+%% profile's OTP + _build tree is not present (e.g. only some OTPs built).
 %% ------------------------------------------------------------------
 t1_cross_version(Config) ->
-    Profiles = [otp26, otp28],
+    Profiles = cross_version_pair(),
     case cross_otp_ready(Profiles) of
         false ->
-            {skip, "cross-OTP installs/builds not present; build with both "
-             "`rebar3 as otp26 eunit` and `rebar3 as otp28 eunit` first"};
+            [P1, P2] = Profiles,
+            {skip, lists:flatten(
+                     io_lib:format(
+                       "cross-OTP installs/builds not present for ~p/~p; "
+                       "build both profiles first", [P1, P2]))};
         true ->
+            [PAProf, PBProf] = Profiles,
             {AName, BName, PathA, PathB} = peer_names(Config, "xv"),
-            SpecA = cross_peer_spec(otp26),
-            SpecB = cross_peer_spec(otp28),
+            SpecA = cross_peer_spec(PAProf),
+            SpecB = cross_peer_spec(PBProf),
             {PA, LogA, _} = start_peer(Config, AName, "ping_peer",
                                        [BName, ?SETTIME],
                                        cfg(Config, default), PathA, SpecA),
@@ -244,20 +256,20 @@ t1_cross_version(Config) ->
                 end,
                 %% dist_util flag-negotiation compatibility across majors:
                 %% mandatory flag sets must be identical on both peers and
-                %% must match the OTP 26/28 constant; the only default-flag
-                %% delta must be exactly DFLAG_ALTACT_SIG.
-                DM26 = maps:get(dflags_mandatory, MAPA),
-                DM28 = maps:get(dflags_mandatory, MAPB),
-                DD26 = maps:get(dflags_default, MAPA),
-                DD28 = maps:get(dflags_default, MAPB),
-                true = DM26 =:= DM28,
-                true = DM26 =:= ?OTP_MANDATORY_DFLAGS,
-                true = (DD28 bxor DD26) =:= ?DFLAG_ALTACT_SIG,
-                ct:log("t1_cross_version: A(26) =~n~p~n B(28) =~n~p",
-                       [MAPA, MAPB]),
-                ct:log("dflags: 26 mandatory=~p default=~p; "
-                       "28 mandatory=~p default=~p",
-                       [DM26, DD26, DM28, DD28]),
+                %% must match the known 26/27/28 constant; the only
+                %% default-flag delta must be exactly DFLAG_ALTACT_SIG.
+                DMA = maps:get(dflags_mandatory, MAPA),
+                DMB = maps:get(dflags_mandatory, MAPB),
+                DDA = maps:get(dflags_default, MAPA),
+                DDB = maps:get(dflags_default, MAPB),
+                true = DMA =:= DMB,
+                true = DMA =:= ?OTP_MANDATORY_DFLAGS,
+                true = (DDB bxor DDA) =:= ?DFLAG_ALTACT_SIG,
+                ct:log("t1_cross_version: A(~p) =~n~p~n B(~p) =~n~p",
+                       [PAProf, MAPA, PBProf, MAPB]),
+                ct:log("dflags: ~p mandatory=~p default=~p; "
+                       "~p mandatory=~p default=~p",
+                       [PAProf, DMA, DDA, PBProf, DMB, DDB]),
                 ok
             after
                 kill_peers([PA, PB])
@@ -1373,6 +1385,44 @@ cross_otp_ready(Profiles) ->
               filelib:is_file(filename:join([otp_install_dir(P), "bin", "erl"]))
                   andalso profile_pa_dirs(P) =/= []
       end, Profiles).
+
+%% The rebar3 profile this CT run was built under shows up in the CT
+%% runner's own code path (_build/<profile>/... entries). Resolve it so
+%% the cross-version pair can be derived per-run instead of hardcoded.
+%% Only the current profile's _build dirs are on the runner's path (peer
+%% VMs get the other profiles' dirs via -pa, but that is their path, not
+%% ours), so the first match is unambiguous.
+current_profile() ->
+    case [P || {P, _V} <- ?OTP_PROFILES,
+               lists:any(fun(Path) ->
+                                 string:find(Path,
+                                             "_build/" ++ atom_to_list(P)) =/= nomatch
+                         end, code:get_path())] of
+        [P | _] -> P;
+        [] ->
+            %% Fallback for a runner not under one of the per-OTP profiles
+            %% (e.g. plain `rebar3 ct`): behave as before and test the
+            %% widest pair.
+            otp28
+    end.
+
+%% The cross-version pair must always span the flag split. OTP 26 and 27
+%% are byte-identical (mandatory 0x403070F94, default 0xD07DF7FBC);
+%% OTP 28 alone adds DFLAG_ALTACT_SIG (0x2000000000). So the widest span
+%% always includes 28. Deriving the low side from the profile under test
+%% makes OTP 27 a real cross-version participant:
+%%
+%%   otp26 run -> 26 <-> 28   (widest span)
+%%   otp27 run -> 27 <-> 28   (27 participates; pins it on the 26 side)
+%%   otp28 run -> 26 <-> 28   (widest span)
+%%
+%% Every pair still satisfies the dflag assertions: mandatory equal on
+%% both peers and default delta == ALTACT_SIG.
+cross_version_pair() ->
+    case current_profile() of
+        otp27 -> [otp27, otp28];
+        _     -> [otp26, otp28]
+    end.
 
 is_beam_dir(Dir) ->
     try

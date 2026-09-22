@@ -2030,7 +2030,7 @@ Harness notes:
 | Test | Unit part | Integration part | Where |
 |------|-----------|------------------|-------|
 | T1   | —          | ✅ CT (incl. both teardown orders) | `test/amqp_dist_SUITE.erl` |
-| T1x  | —          | ✅ CT `t1_cross_version` (OTP 26 ↔ 28; dflag compat asserted) | `test/amqp_dist_SUITE.erl` |
+| T1x  | —          | ✅ CT `t1_cross_version` (OTP 26 ↔ 28, and 27 ↔ 28 under the otp27 run; dflag compat asserted) | `test/amqp_dist_SUITE.erl` |
 | T2   | —          | ✅ CT (3 gated simultaneous runs) | `test/amqp_dist_SUITE.erl` |
 | T3   | ✅ `send_pending/2` FIFO + empty-queue | ✅ CT `t3_handshake_buffering` (real-broker handshake-phase buffering + send_pending flush) | `test/amqp_dist_eunit_tests.erl`, `test/amqp_dist_SUITE.erl` |
 | T4   | ✅ `death_row/0,1` → `connection_closed` | ✅ CT burst (20×1 KiB + 1 MiB round-trips) + idle (`net_ticktime 3`) | `test/amqp_dist_SUITE.erl` |
@@ -2086,7 +2086,8 @@ iolist send path.
   `setup` paths) to pin down symmetrical handshake.
 
 Currently-implemented scope: same-version mutual handshake + teardown orders +
-cross-version handshake (`t1_cross_version`, OTP 26 ↔ 28) are covered. NOTE: the
+cross-version handshake (`t1_cross_version`; pair derived per-run — 26 ↔ 28, and
+27 ↔ 28 under the otp27 run) are covered. NOTE: the
 two-way `nodes()` invariant is relaxed to "at least one side connected + rpc" because
 the current code frequently ends up with a one-sided data path (see harness findings);
 re-tighten after C1/C3/C4.
@@ -2480,13 +2481,24 @@ appeared and then reverted": it was someone making the build work. Committing th
 correct escript (`929dfe2`) is the right fix; the machine-specific path is still
 wrong to commit and is no longer needed.
 
-### 16.5.b — `t1_cross_version` hardcodes the pair `[otp26, otp28]` (coverage note)
+### 16.5.b — `t1_cross_version` now derives its pair from the profile under test (FIXED)
 
-The profile under test does not select the peer pair: `Profiles = [otp26, otp28]` is
-literal, so the otp27 CT run spawns 26↔28 peers exactly like the other two. **OTP 27
-never participates as a cross-version peer; all three runs assert the same pair.**
+Previously `Profiles = [otp26, otp28]` was literal, so the otp27 CT run spawned 26↔28
+peers exactly like the other two — **OTP 27 never participated** as a cross-version
+peer. Fixed in `test/amqp_dist_SUITE.erl`:
 
-Measured directly (`erts_internal:get_dflags/0`, this machine):
+```erlang
+current_profile()     % profile under test, read off the CT runner's code path
+cross_version_pair()  % otp27 run -> [otp27, otp28]; otherwise [otp26, otp28]
+```
+
+Each run now tests a pair from a *different* perspective:
+
+- otp26 run: peer A = 26.2.5, peer B = 28.5.0.4 (widest span)
+- otp27 run: peer A = 27.3.4.15, peer B = 28.5.0.4 (**27 is now a real participant**)
+- otp28 run: peer A = 26.2.5, peer B = 28.5.0.4 (widest span)
+
+Measured dflags (direct `erts_internal:get_dflags/0`, this machine):
 
 | OTP       | mandatory     | default         |
 |-----------|---------------|-----------------|
@@ -2494,15 +2506,15 @@ Measured directly (`erts_internal:get_dflags/0`, this machine):
 | 27.3.4.15 | `0x403070F94` | `0xD07DF7FBC`   |
 | 28.5.0.4  | `0x403070F94` | `0x2D07DF7FBC`  |
 
-**27 is byte-identical to 26**; 28 alone adds `DFLAG_ALTACT_SIG` (`0x2000000000`).
-This confirms the suite's three assertions on real data (mandatory equal across
-majors; mandatory = `?OTP_MANDATORY_DFLAGS`; default delta exactly `ALTACT_SIG`) and
-means 26↔28 *is* the widest span — a 26↔27 or 27↔28 pair would test strictly less.
-
-So coverage is adequate **by luck, not by construction**: nothing asserts 27 sits on
-the 26 side of the split, and the next OTP that moves a flag will make the hardcoded
-pair silently miss it. Cheap fix: derive the pair from the profile under test, or
-add 27 to the tripwire so a future divergence fails loudly instead of going untested.
+27 is byte-identical to 26; 28 alone adds `DFLAG_ALTACT_SIG` (`0x2000000000`). So the
+otp27-run pair 27↔28 is still the full flag span, and **every** combination satisfies
+the three assertions: mandatory equal on both peers, mandatory = `?OTP_MANDATORY_DFLAGS`,
+default delta exactly `ALTACT_SIG`. Verified live: otp27 CT run now logs
+`dflags: otp27 mandatory=17230663572 default=55966662588; otp28 ... default=193405616060`
+and the `peer cmd:` lines name `erlangs/27.3.4.15/bin/erl` and
+`erlangs/28.5.0.4/bin/erl`. `current_profile/0` falls back to `otp28` for a runner not
+under one of the per-OTP profiles (plain `rebar3 ct`), preserving the widest-pair
+behavior.
 
 ### 16.5.c — `cross_otp_ready/1` still skips silently (unchanged, now non-blocking)
 
