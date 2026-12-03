@@ -515,14 +515,13 @@ dist_cntrlr_output_loop(DHandle, Pid) ->
 
     end.
 
+-spec death_row() -> no_return().
 death_row() ->
+    %% We never exit with the `normal' reason since it
+    %% wont bring down linked processes...
     death_row(connection_closed).
 
-death_row(normal) ->
-    %% We do not want to exit with normal
-    %% exit reason since it wont bring down
-    %% linked processes...
-    death_row();
+-spec death_row(atom()) -> no_return().
 death_row(Reason) ->
     %% When the connection is on its way down operations
     %% begin to fail. We catch the failures and call

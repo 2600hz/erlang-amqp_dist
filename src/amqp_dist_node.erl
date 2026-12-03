@@ -318,7 +318,7 @@ code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 
--spec encode(term()) -> kz_term:ne_binary().
+-spec encode(term()) -> binary().
 encode(Term) ->
     base64:encode(term_to_binary(Term)).
 
