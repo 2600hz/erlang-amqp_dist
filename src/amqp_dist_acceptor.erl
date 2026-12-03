@@ -581,7 +581,7 @@ close_channel(Broker = #{connection := Connection
 close_channel(Broker) ->
     maps:without([channel], Broker).
 
--spec decode(kz_term:api_binary()) -> term().
+-spec decode('undefined' | binary()) -> term().
 decode('undefined') -> 'undefined';
 decode(Bin) ->
     binary_to_term(base64:decode(Bin)).
